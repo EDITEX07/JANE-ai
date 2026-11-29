@@ -1172,88 +1172,91 @@ def _jane_live_face(emotion='neutral', status='ready', accent=None, compact=True
     components.html(doc,height=h,scrolling=False)
 
 def _jane_live_reply_stream(prompt, recent_messages=None):
-    """Stream a concise Live Chat reply with a low-latency output budget."""
+    """Generate a short spoken reply; continue to another provider if a stream is empty."""
     recent_messages = recent_messages or []
     mode = st.session_state.get('intelligence_mode', 'Adaptive')
     mode_instructions = {
         'General': 'Use natural, direct conversation. Keep simple answers short and expand only when needed.',
         'Adaptive': 'Infer what the user needs and respond naturally and usefully. Adapt detail to the situation.',
-        'Thinker': 'For complex questions, consider assumptions, alternatives, edge cases, and consistency before answering. Never reveal private chain-of-thought.',
+        'Thinker': 'For complex questions, consider assumptions, alternatives, edge cases, and consistency. Never reveal private chain-of-thought.',
     }
     system = (
         'You are J.A.N.E., a warm, intelligent, naturally conversational boy AI assistant in Live Chat. '
-        'Answer directly in natural spoken style. Usually use 1-3 sentences and aim for under 45 words. '
-        'Give longer answers only when the user asks for detail or the task requires it. '
-        'Never reveal private chain-of-thought. Do not add filler before answering. '
+        'Answer directly in natural spoken style, usually 1-3 sentences and under 45 words. '
+        'Give longer answers only when requested or necessary. Never reveal private chain-of-thought. '
+        'Do not add filler before answering. '
         f"Active intelligence mode: {mode}. {mode_instructions.get(mode, mode_instructions['Adaptive'])}"
     )
     if st.session_state.get('assistant_style') == 'Jarvis':
-        system += ' Use the same Jarvis voice style as normal chat: composed, concise, polished, and address the user as Sir only when natural.'
+        system += ' Use a composed, concise, polished Jarvis style; address the user as Sir only when natural.'
     history = []
     for m in recent_messages[-2:]:
         role = 'user' if m.get('role') == 'user' else 'assistant'
         history.append({'role': role, 'content': str(m.get('content', ''))[-700:]})
     history.append({'role': 'user', 'content': str(prompt)})
-    yielded_any = False
     last_error = None
+
     for name in ['groq', 'gemini', 'openai']:
+        provider_yielded = False
         try:
             if name == 'gemini':
                 clients = _jane_gemini_clients()
                 if not clients:
                     raise RuntimeError('Gemini is not configured.')
                 _, client = clients[0]
-                contents = [(('User: ' if m['role'] == 'user' else 'J.A.N.E.: ') + m['content']) for m in history]
+                contents = [system] + [(('User: ' if m['role'] == 'user' else 'J.A.N.E.: ') + m['content']) for m in history]
                 stream = client.models.generate_content_stream(
                     model=_jane_gemini_model('GEMINI_MODEL'),
                     contents='\n\n'.join(contents),
-                    config=types.GenerateContentConfig(max_output_tokens=512, temperature=0.45),
+                    config=types.GenerateContentConfig(max_output_tokens=192, temperature=0.45),
                 )
                 for chunk in stream:
                     piece = getattr(chunk, 'text', None)
                     if piece:
-                        yielded_any = True
+                        provider_yielded = True
                         yield piece
-                return
-            if name == 'openai':
-                key = st.secrets.get('OPENAI_API_KEY')
+            elif name == 'openai':
+                key = _jane_secret('OPENAI_API_KEY')
                 if not key or OpenAI is None:
                     raise RuntimeError('OpenAI is not configured.')
-                c = OpenAI(api_key=key)
+                c = OpenAI(api_key=key, timeout=22.0, max_retries=0)
                 stream = c.responses.create(
-                    model=st.secrets.get('OPENAI_MODEL', 'gpt-4.1-mini'),
-                    instructions=system, input=history, max_output_tokens=512, stream=True,
+                    model=_jane_secret('OPENAI_MODEL') or 'gpt-4.1-mini',
+                    instructions=system, input=history, max_output_tokens=192, stream=True,
                 )
                 for event in stream:
                     if getattr(event, 'type', '') == 'response.output_text.delta':
                         delta = getattr(event, 'delta', '') or ''
                         if delta:
-                            yielded_any = True
+                            provider_yielded = True
                             yield delta
+            else:
+                key = _jane_secret('GROQ_API_KEY')
+                if not key or OpenAI is None:
+                    raise RuntimeError('Groq is not configured.')
+                c = OpenAI(api_key=key, base_url='https://api.groq.com/openai/v1', timeout=22.0, max_retries=0)
+                stream = c.chat.completions.create(
+                    model=_jane_secret('GROQ_MODEL') or 'llama-3.3-70b-versatile',
+                    messages=[{'role': 'system', 'content': system}] + history,
+                    max_tokens=192, temperature=0.45, stream=True,
+                )
+                for chunk in stream:
+                    choices = getattr(chunk, 'choices', None) or []
+                    if choices:
+                        delta = getattr(getattr(choices[0], 'delta', None), 'content', None)
+                        if delta:
+                            provider_yielded = True
+                            yield delta
+            if provider_yielded:
                 return
-            key = _jane_secret('GROQ_API_KEY')
-            if not key or OpenAI is None:
-                raise RuntimeError('Groq is not configured.')
-            c = OpenAI(api_key=key, base_url='https://api.groq.com/openai/v1')
-            stream = c.chat.completions.create(
-                model=_jane_secret('GROQ_MODEL') or 'llama-3.3-70b-versatile',
-                messages=[{'role': 'system', 'content': system}] + history,
-                max_tokens=512, temperature=0.45, stream=True,
-            )
-            for chunk in stream:
-                choices = getattr(chunk, 'choices', None) or []
-                if choices:
-                    delta = getattr(getattr(choices[0], 'delta', None), 'content', None)
-                    if delta:
-                        yielded_any = True
-                        yield delta
-            return
+            last_error = RuntimeError(f'{name} returned an empty response.')
         except Exception as exc:
             last_error = exc
-            if yielded_any:
-                raise
+            if provider_yielded:
+                return
             continue
-    yield "I couldn't reach an AI provider right now. Please try again in a moment." if last_error else "I'm here. Try that again?"
+
+    yield "I'm here, but my AI connection didn't return a reply. Please try once more."
 
 def _jane_live_reply(prompt, recent_messages=None):
     return ''.join(_jane_live_reply_stream(prompt, recent_messages)).strip()
@@ -3596,7 +3599,9 @@ if workspace_view == "Live Chat":
                 if transcript:
                     st.session_state["jane_live_last_user_text"]=transcript
                     emotion=_jane_live_detect_emotion(transcript)
-                    live_reply=_jane_live_reply(transcript,live_history[-4:])
+                    live_reply=_jane_live_reply(transcript,live_history[-4:]).strip()
+                    if not live_reply:
+                        live_reply="I heard you, but my AI connection returned an empty reply. Please try again."
                     live_history.extend([{"role":"user","content":transcript},{"role":"assistant","content":live_reply}])
                     del live_history[:-8]
         except Exception:
@@ -3608,6 +3613,7 @@ if workspace_view == "Live Chat":
     pending_reply=str(st.session_state.get("jane_live_pending_voice_reply","") or "")
     if pending_reply:
         _jane_live_face(st.session_state.get("jane_live_last_emotion","neutral"),"speaking",accent=theme["accent"],compact=False)
+        st.markdown(f"<div style='text-align:center;color:{theme['bright']};font-weight:700;margin:8px 0'>Jane's reply is ready — tap Hear Jane if audio doesn't start.</div>",unsafe_allow_html=True)
         _jane_live_speech_component(pending_reply,theme["accent"])
         st.session_state["jane_live_pending_voice_reply"]=""
     st.markdown(f"<div style='text-align:center;color:{theme['bright']};font-size:11px;letter-spacing:1.4px;margin:0 0 10px'>VOICE ONLY · NO TRANSCRIPT BUBBLES</div>",unsafe_allow_html=True)
