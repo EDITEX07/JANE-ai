@@ -1041,6 +1041,28 @@ def _jane_live_detect_emotion(text):
     if not t:
         return 'neutral'
 
+    # Keep J.A.N.E. welcoming when the user asks about his identity or creators.
+    # These intent checks intentionally run before generic question/emotion scoring.
+    self_identity_patterns = (
+        r'\bwho are you\b', r'\bwhat are you\b', r'\bwho made you\b',
+        r'\bwho created you\b', r'\bwho developed you\b',
+        r'\bwho is your (?:developer|creator|maker)\b',
+        r'\bwho built you\b', r'\bwho is jane\b',
+        r'\bwho is j\.?a\.?n\.?e\.?\b',
+        r'\bwho made jane\b', r'\bwho created jane\b',
+        r'\bwho developed jane\b', r'\bdeveloper(s)?\b.*\bjane\b',
+        r'\bjane\b.*\bdeveloper(s)?\b',
+        r'\bmain developer\b', r'\bmodule tester\b',
+        r'\bpartner and module tester\b',
+        r'\bask jane anything\b', r'\bask j\.?a\.?n\.?e\.? anything\b',
+        r'\bwho are (?:your )?(?:developers?|creators?|makers?)\b',
+        r'\bwho (?:made|created|developed|built) (?:jane|j\.?a\.?n\.?e\.?)\b',
+        r'\bwho is (?:jane|j\.?a\.?n\.?e\.?)\b',
+        r'\bwho are you made by\b', r'\bwho are you created by\b',
+    )
+    if any(re.search(pattern, t) for pattern in self_identity_patterns):
+        return 'smiling'
+
     scores = {k: 0 for k in [
         'neutral', 'smiling', 'frowning', 'sad', 'crying',
         'serious', 'curious', 'thinking',
@@ -1181,7 +1203,15 @@ def _jane_live_reply_stream(prompt, recent_messages=None):
         'Thinker': 'For complex questions, consider assumptions, alternatives, edge cases, and consistency. Never reveal private chain-of-thought.',
     }
     system = (
-        'You are J.A.N.E., a warm, intelligent, naturally conversational boy AI assistant in Live Chat. '
+        'You are J.A.N.E. (Judicial Analytical and Neuroresearch Engine), a male/boy AI assistant. '
+        'Your project was created by Vihaan Shirale (Main Developer) and Tanish Khandare '
+        '(Partner and Module Tester). If asked who you are, who made/developed/created you, '
+        'or about your developers, answer warmly and accurately using these exact names and roles. '
+        'Do not say that OpenAI created or developed the J.A.N.E. project. If asked separately '
+        'which AI model or API provider powers a configured response, be honest that the app may '
+        'use its configured AI provider; distinguish the provider from J.A.N.E. project creators. '
+        'Use a friendly, positive smile in your Live Chat face whenever the user asks about your '
+        'identity or developers. Do not tell the user to “ask Jane anything” in Live Chat. '
         'Answer directly in natural spoken style, usually 1-3 sentences and under 45 words. '
         'Give longer answers only when requested or necessary. Never reveal private chain-of-thought. '
         'Do not add filler before answering. '
@@ -3550,16 +3580,16 @@ else:
     st.markdown('<div class="jane-title">J.A.N.E.</div><div class="jane-subtitle">Judicial · Analytical · Neuroresearch Engine</div>', unsafe_allow_html=True)
 st.markdown('<div class="core-wrap" aria-label="Animated J.A.N.E. energy core"><div class="energy-core"><div class="core-dot"></div></div></div>', unsafe_allow_html=True)
 
-# Four themed workspace buttons. Boardroom remains protected by the server-side Firebase gate below.
+# Five themed workspace buttons. Boardroom remains protected by the server-side Firebase gate below.
 _current_user_email = str((st.session_state.get("auth_user") or {}).get("email", "")).strip().casefold()
 _boardroom_menu_visible = _current_user_email in BOARDROOM_ALLOWED_EMAILS
-_workspace_options = ["Chat", "Live Chat", "Boardroom", "Image Studio"]
+_workspace_options = ["Chat", "Live Chat", "Boardroom", "Image Studio", "3D Model Studio"]
 if st.session_state.get("jane_workspace_view") not in _workspace_options:
     st.session_state["jane_workspace_view"] = "Chat"
 
 st.markdown(f"""<style>
 .st-key-main_workspace_chat button,.st-key-main_workspace_live_chat button,
-.st-key-main_workspace_boardroom button,.st-key-main_workspace_image_studio button{{
+.st-key-main_workspace_boardroom button,.st-key-main_workspace_image_studio button,.st-key-main_workspace_3d_model_studio button{{
  min-height:46px!important;height:auto!important;padding:10px 6px!important;
  border-radius:16px!important;font-size:11px!important;letter-spacing:.45px!important;
  font-weight:800!important;border:1px solid {theme['accent']}66!important;
@@ -3568,14 +3598,14 @@ st.markdown(f"""<style>
  white-space:normal!important;line-height:1.2!important;
 }}
 .st-key-main_workspace_chat button[kind="primary"],.st-key-main_workspace_live_chat button[kind="primary"],
-.st-key-main_workspace_boardroom button[kind="primary"],.st-key-main_workspace_image_studio button[kind="primary"]{{
+.st-key-main_workspace_boardroom button[kind="primary"],.st-key-main_workspace_image_studio button[kind="primary"],.st-key-main_workspace_3d_model_studio button[kind="primary"]{{
  border:1px solid {theme['accent']}!important;color:{theme['bright']}!important;
  background:linear-gradient(135deg,{theme['accent']}22,rgba(12,10,15,.96))!important;
  box-shadow:0 0 18px {theme['accent']}38,inset 0 0 12px {theme['accent']}12!important;
 }}
 </style>""",unsafe_allow_html=True)
-_nav_cols=st.columns(4,gap="small")
-_nav_items=[("Chat","💬  CHAT","main_workspace_chat"),("Live Chat","◉  LIVE CHAT","main_workspace_live_chat"),("Boardroom","🏛  BOARDROOM","main_workspace_boardroom"),("Image Studio","🎨  IMAGE STUDIO","main_workspace_image_studio")]
+_nav_cols=st.columns(5,gap="small")
+_nav_items=[("Chat","💬  CHAT","main_workspace_chat"),("Live Chat","◉  LIVE CHAT","main_workspace_live_chat"),("Boardroom","🏛  BOARDROOM","main_workspace_boardroom"),("Image Studio","🎨  IMAGE STUDIO","main_workspace_image_studio"),("3D Model Studio","🧊  3D MODELS","main_workspace_3d_model_studio")]
 for _col,(_name,_label,_key) in zip(_nav_cols,_nav_items):
     with _col:
         _active=st.session_state.get("jane_workspace_view","Chat")==_name
@@ -3626,6 +3656,55 @@ if workspace_view == "Live Chat":
         st.session_state["jane_live_pending_audio"]={"data":audio_bytes,"name":getattr(audio,"name","voice.wav"),"type":getattr(audio,"type","audio/wav") or "audio/wav"}
         st.rerun()
     st.caption("Record · Send · Listen. Your transcript is not displayed or added to your regular chat history. Live voice uses the selected UI color, speech speed, and assistant style.")
+    st.stop()
+
+if workspace_view == "3D Model Studio":
+    st.markdown("## 🧊 3D Model Studio")
+    st.caption("Build a dimensioned starter model and download editable OpenSCAD source. AI text-to-mesh generation is the next integration milestone.")
+
+    model_types = ["Phone stand", "Keychain tag", "Desk organizer", "Storage box"]
+    model_col, preview_col = st.columns([1.05, 0.95], gap="large")
+    with model_col:
+        with st.form("jane_3d_model_form", clear_on_submit=False):
+            model_type = st.selectbox("Starter model", model_types, key="jane_3d_model_type")
+            model_prompt = st.text_input("Model description / label", key="jane_3d_model_prompt", placeholder="Example: Minimal phone stand with my initials")
+            dim1, dim2 = st.columns(2)
+            with dim1:
+                model_width = st.slider("Width (mm)", 25, 180, 80, key="jane_3d_width")
+                model_depth = st.slider("Depth (mm)", 20, 160, 70, key="jane_3d_depth")
+            with dim2:
+                model_height = st.slider("Height (mm)", 15, 180, 100, key="jane_3d_height")
+                model_thickness = st.slider("Wall / part thickness (mm)", 2, 15, 5, key="jane_3d_thickness")
+            model_submit = st.form_submit_button("⚙️ Build starter model", use_container_width=True)
+
+    if model_submit:
+        safe_label = re.sub(r"[^a-zA-Z0-9_-]+", "_", model_prompt.strip()).strip("_")[:36] or model_type.lower().replace(" ", "_")
+        w, d, h, t = map(float, (model_width, model_depth, model_height, model_thickness))
+        if model_type == "Phone stand":
+            scad = f'''// J.A.N.E. 3D Model Studio — parametric phone stand\n// Units: millimeters. Open in OpenSCAD, press F6, then File > Export > Export as STL.\nwidth={w}; depth={d}; height={h}; thickness={t};\nunion() {{\n  cube([width, depth, thickness]);\n  translate([0, depth-thickness, thickness]) rotate([18,0,0]) cube([width, thickness, height-thickness]);\n  translate([0, thickness, thickness]) cube([width, thickness*1.5, thickness*2]);\n}}\n'''
+        elif model_type == "Keychain tag":
+            scad = f'''// J.A.N.E. 3D Model Studio — parametric keychain tag\n// Units: millimeters. Open in OpenSCAD, press F6, then export STL.\nwidth={w}; depth={max(20.0,d/2)}; thickness={t}; hole_d=5;\ndifference() {{\n  cube([width, depth, thickness]);\n  translate([min(width/2,10), depth/2, -0.1]) cylinder(h=thickness+0.2, d=hole_d, $fn=48);\n}}\n'''
+        elif model_type == "Desk organizer":
+            scad = f'''// J.A.N.E. 3D Model Studio — hollow desk organizer\n// Units: millimeters. Open in OpenSCAD, press F6, then export STL.\nwidth={w}; depth={d}; height={h}; wall={t};\ndifference() {{\n  cube([width,depth,height]);\n  translate([wall,wall,wall]) cube([max(1,width-2*wall),max(1,depth-2*wall),height]);\n}}\n'''
+        else:
+            scad = f'''// J.A.N.E. 3D Model Studio — hollow storage box with open top\n// Units: millimeters. Open in OpenSCAD, press F6, then export STL.\nwidth={w}; depth={d}; height={h}; wall={t};\ndifference() {{\n  cube([width,depth,height]);\n  translate([wall,wall,wall]) cube([max(1,width-2*wall),max(1,depth-2*wall),height]);\n}}\n'''
+        st.session_state["jane_3d_generated_scad"] = scad
+        st.session_state["jane_3d_generated_filename"] = safe_label + ".scad"
+        st.session_state["jane_3d_generated_model_type"] = model_type
+
+    with preview_col:
+        st.markdown("### Preview")
+        st.info("This first milestone provides preset-based CAD geometry. The live AI mesh generator and STL/3MF export will be added in the next stage.")
+        st.markdown(f"**Selected:** {st.session_state.get('jane_3d_model_type','Phone stand')}  ·  **Dimensions:** {st.session_state.get('jane_3d_width',80)} × {st.session_state.get('jane_3d_depth',70)} × {st.session_state.get('jane_3d_height',100)} mm")
+        st.markdown("<div style='border:1px solid " + theme['accent'] + "66;border-radius:18px;padding:20px;background:radial-gradient(circle at 50% 35%," + theme['accent'] + "18,rgba(8,8,12,.96) 70%);text-align:center;color:" + theme['bright'] + ";min-height:180px;display:flex;align-items:center;justify-content:center'><div><div style='font-size:58px;filter:drop-shadow(0 0 18px " + theme['accent'] + ")'>🧊</div><b>CAD model workspace</b><br><span style='font-size:12px;opacity:.75'>Choose a starter model and build it to generate editable CAD source.</span></div></div>", unsafe_allow_html=True)
+
+    generated_scad = st.session_state.get("jane_3d_generated_scad", "")
+    if generated_scad:
+        st.success("Starter CAD source generated. To make a printable STL: open the downloaded .scad file in OpenSCAD, press F6 (Render), then choose File → Export → Export as STL.")
+        st.download_button("⬇ Download CAD source (.scad)", data=generated_scad, file_name=st.session_state.get("jane_3d_generated_filename", "jane_model.scad"), mime="text/plain", use_container_width=True, key="jane_3d_download_scad")
+        with st.expander("View / copy generated CAD source"):
+            st.code(generated_scad, language="openscad")
+    st.markdown("<div class='jane-footer'>J.A.N.E. 3D Model Studio · Step 1: Parametric CAD starter models</div>", unsafe_allow_html=True)
     st.stop()
 
 if workspace_view == "Image Studio":
