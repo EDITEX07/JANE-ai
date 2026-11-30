@@ -1238,7 +1238,7 @@ def _jane_live_reply_stream(prompt, recent_messages=None):
                 stream = client.models.generate_content_stream(
                     model=_jane_gemini_model('GEMINI_MODEL'),
                     contents='\n\n'.join(contents),
-                    config=types.GenerateContentConfig(max_output_tokens=192, temperature=0.45),
+                    config=types.GenerateContentConfig(max_output_tokens=512, temperature=0.45),
                 )
                 for chunk in stream:
                     piece = getattr(chunk, 'text', None)
@@ -1268,7 +1268,7 @@ def _jane_live_reply_stream(prompt, recent_messages=None):
                 stream = c.chat.completions.create(
                     model=_jane_secret('GROQ_MODEL') or 'llama-3.3-70b-versatile',
                     messages=[{'role': 'system', 'content': system}] + history,
-                    max_tokens=192, temperature=0.45, stream=True,
+                    max_tokens=512, temperature=0.45, stream=True,
                 )
                 for chunk in stream:
                     choices = getattr(chunk, 'choices', None) or []
@@ -4363,6 +4363,12 @@ if prompt:
     web_images = []
     streamed_answer = False
     detected_file_ext = None if image_mode == "Generate image" else _detect_file_creation_request(prompt)
+    # Detect coding work before any provider call so Gemini, OpenAI and Groq
+    # all receive the same output budget and completeness requirements.
+    code_generation_request = bool(re.search(
+        r"\b(code|coding|program|programming|source\s*code|html|javascript|typescript|python|css|sql|script|website|web\s*app|game|openscad|blender|freecad|java|c\+\+|rust|react|streamlit|api|function|class|debug|bug|refactor|compiler)\b",
+        prompt, flags=re.IGNORECASE,
+    ))
     if st.session_state.api_enabled:
         try:
             if image_mode == "Generate image" or _jane_wants_auto_image(prompt):
@@ -4473,18 +4479,17 @@ if prompt:
                 # budget. The previous default/low output budget caused long programs to
                 # stop after roughly 100 lines. API/model limits still apply, so the
                 # instruction below asks the model to continue in numbered parts when needed.
-                code_generation_request = bool(re.search(
-                    r"\b(code|coding|program|programming|source\s*code|html|javascript|typescript|python|css|sql|script|website|web\s*app|game|openscad|blender|freecad|java|c\+\+|rust)\b",
-                    prompt, flags=re.IGNORECASE,
-                ))
                 if code_generation_request:
                     conversation.append(
-                        "LONG-CODE OUTPUT REQUIREMENT: Do not impose an arbitrary line, file-size, or 100-line limit. "
-                        "Provide the complete requested implementation, including all required functions, classes, handlers, "
-                        "styles, and setup code. Do not replace sections with ellipses, comments such as 'rest of code here', "
-                        "or summaries. If the complete answer cannot fit in one model response, stop at a clean boundary, "
-                        "label it PART 1 of N (or PART 1, continuation required), state the exact next section, and continue "
-                        "when asked 'continue' without repeating earlier code. Prefer complete runnable files over arbitrary line counts."
+                        "CODE TASK: Treat the user's latest message as the primary specification. First identify the exact "
+                        "deliverable and constraints from the current request and attached project context. Preserve existing "
+                        "features and architecture unless the user explicitly asks to remove or replace them. Return complete, "
+                        "usable code for every requested file/section; include imports, dependencies, handlers, styles and "
+                        "integration points that are actually needed. Never use ellipses, placeholders, pseudocode, or phrases "
+                        "like 'rest of code here' in place of implementation. Explain any assumptions briefly. If output limits "
+                        "prevent completion, end only at a clean file/section boundary, state exactly what remains, and mark "
+                        "CONTINUATION REQUIRED. On a follow-up such as 'continue', resume from that exact point without "
+                        "restarting or repeating completed sections. Do not claim code was tested unless it was tested."
                     )
                 generation_config = {"max_output_tokens": 32768} if code_generation_request else {}
                 if internet_search_enabled:
@@ -4503,35 +4508,64 @@ if prompt:
                 final_stream_chunk = {"value": None}
 
                 def _jane_text_stream():
+                    """Stream Gemini output and automatically continue when it hits its token ceiling."""
                     last_error = None
                     for key_label, active_client in gemini_clients:
                         candidates = _jane_gemini_model_candidates(active_client, "GEMINI_MODEL")
                         for candidate in candidates:
                             try:
-                                for stream_chunk in active_client.models.generate_content_stream(
-                                    model=str(candidate).removeprefix("models/"),
-                                    contents="\\n\\n".join(conversation),
-                                    config=request_config,
-                                ):
-                                    final_stream_chunk["value"] = stream_chunk
-                                    chunk_grounding = getattr(stream_chunk, "grounding_metadata", None)
-                                    if chunk_grounding is not None:
-                                        final_stream_chunk["grounding"] = chunk_grounding
-                                    piece = getattr(stream_chunk, "text", None)
-                                    if piece:
-                                        stream_chunks.append(piece)
-                                        yield piece
+                                active_contents = "\n\n".join(conversation)
+                                continuation_count = 0
+                                while True:
+                                    last_chunk = None
+                                    pass_text = []
+                                    for stream_chunk in active_client.models.generate_content_stream(
+                                        model=str(candidate).removeprefix("models/"),
+                                        contents=active_contents,
+                                        config=request_config,
+                                    ):
+                                        last_chunk = stream_chunk
+                                        final_stream_chunk["value"] = stream_chunk
+                                        chunk_grounding = getattr(stream_chunk, "grounding_metadata", None)
+                                        if chunk_grounding is not None:
+                                            final_stream_chunk["grounding"] = chunk_grounding
+                                        piece = getattr(stream_chunk, "text", None)
+                                        if piece:
+                                            pass_text.append(piece)
+                                            stream_chunks.append(piece)
+                                            yield piece
+
+                                    raw_finish_reason = getattr(last_chunk, "finish_reason", None) if last_chunk is not None else None
+                                    if raw_finish_reason is None and last_chunk is not None:
+                                        candidates_in_chunk = getattr(last_chunk, "candidates", None) or []
+                                        if candidates_in_chunk:
+                                            raw_finish_reason = getattr(candidates_in_chunk[0], "finish_reason", None)
+                                    finish_reason = str(raw_finish_reason or "").upper()
+                                    hit_token_limit = "MAX_TOKENS" in finish_reason or "MAXTOKENS" in finish_reason
+                                    if not hit_token_limit:
+                                        break
+                                    if not pass_text:
+                                        break
+                                    continuation_count += 1
+                                    if continuation_count > 3:
+                                        yield "\n\n[The provider's output limit was reached. Ask J.A.N.E. to continue from this point.]"
+                                        break
+                                    active_contents += (
+                                        "\n\nPREVIOUS ASSISTANT OUTPUT (already shown to the user; do not repeat):\n"
+                                        + "".join(pass_text)
+                                        + "\n\nCONTINUE THE SAME RESPONSE NOW. Resume with the next missing word/line/section. "
+                                        "Do not restart, summarize, or repeat completed content. Finish the requested task fully."
+                                    )
                                 st.session_state["jane_last_working_gemini_model"] = str(candidate)
                                 st.session_state["jane_last_working_gemini_key"] = key_label
                                 return
                             except Exception as exc:
-                                # Never restart another provider after partial text was already shown.
+                                # Never switch providers after any visible text; that would duplicate the answer.
                                 if stream_chunks:
                                     raise
                                 last_error = exc
                                 if not _jane_should_failover_gemini(exc) and not _jane_is_model_not_found_error(exc):
                                     raise
-                                # Model-not-found: continue with the next model on this key.
                                 continue
                     if last_error:
                         raise last_error
@@ -4681,8 +4715,11 @@ if prompt:
                         for item in chat["messages"][-6:]:
                             role = "user" if item.get("role") == "user" else "assistant"
                             content = str(item.get("content", ""))
-                            # Preserve recent context while avoiding very large individual turns.
-                            content = content[-2500:]
+                            # Never chop off the beginning of the latest user instruction.
+                            if not (role == "user" and item is chat["messages"][-1]):
+                                content = content[-5000:]
+                            else:
+                                content = content[:24000]
                             history.append({"role": role, "content": content})
                         # Initialize the OpenAI client before using the fallback stream.
                         openai_client = OpenAI(api_key=openai_key)
