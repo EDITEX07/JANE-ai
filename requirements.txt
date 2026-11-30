@@ -16,3 +16,4 @@ striprtf
 pyarrow
 reportlab
 trimesh>=4.0,<5
+scipy>=1.10,<2
