@@ -15,3 +15,4 @@ odfpy
 striprtf
 pyarrow
 reportlab
+trimesh>=4.0,<5
