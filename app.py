@@ -12,6 +12,7 @@ from datetime import datetime, timedelta
 import time
 import secrets
 import re
+import html
 
 import pandas as pd
 from PIL import Image
@@ -1026,6 +1027,366 @@ if st.session_state.get("ui_theme") not in {"Red", "Blue", "Green", "Pink", "Pur
 # Live AI requests are always enabled; there is no user-facing on/off switch.
 st.session_state.api_enabled = True
 
+
+
+# -------------------- LIVE CHAT VOICE HELPERS --------------------
+def _jane_live_detect_emotion(text):
+    """Infer the user's visible emotional state for the Live Chat character.
+
+    The face is intentionally driven by the user's latest message, not by
+    J.A.N.E.'s generated reply.  This prevents polite words such as "great"
+    or "happy to help" from making the character smile after a sad message.
+    """
+    t = str(text or '').lower().strip()
+    if not t:
+        return 'neutral'
+
+    # Keep J.A.N.E. welcoming when the user asks about his identity or creators.
+    # These intent checks intentionally run before generic question/emotion scoring.
+    self_identity_patterns = (
+        r'\bwho are you\b', r'\bwhat are you\b', r'\bwho made you\b',
+        r'\bwho created you\b', r'\bwho developed you\b',
+        r'\bwho is your (?:developer|creator|maker)\b',
+        r'\bwho built you\b', r'\bwho is jane\b',
+        r'\bwho is j\.?a\.?n\.?e\.?\b',
+        r'\bwho made jane\b', r'\bwho created jane\b',
+        r'\bwho developed jane\b', r'\bdeveloper(s)?\b.*\bjane\b',
+        r'\bjane\b.*\bdeveloper(s)?\b',
+        r'\bmain developer\b', r'\bmodule tester\b',
+        r'\bpartner and module tester\b',
+        r'\bask jane anything\b', r'\bask j\.?a\.?n\.?e\.? anything\b',
+        r'\bwho are (?:your )?(?:developers?|creators?|makers?)\b',
+        r'\bwho (?:made|created|developed|built) (?:jane|j\.?a\.?n\.?e\.?)\b',
+        r'\bwho is (?:jane|j\.?a\.?n\.?e\.?)\b',
+        r'\bwho are you made by\b', r'\bwho are you created by\b',
+    )
+    if any(re.search(pattern, t) for pattern in self_identity_patterns):
+        return 'smiling'
+
+    scores = {k: 0 for k in [
+        'neutral', 'smiling', 'frowning', 'sad', 'crying',
+        'serious', 'curious', 'thinking',
+    ]}
+    groups = {
+        'crying': [
+            'crying', 'i am crying', "i'm crying", 'tears', 'in tears',
+            'sob', 'sobbing', 'cant stop crying', "can't stop crying",
+            '😭', '😭😭', '😢😢',
+        ],
+        'sad': [
+            'sad', 'unhappy', 'upset', 'hurt', 'heartbroken', 'lonely',
+            'alone', 'miss you', 'miss him', 'miss her', 'miss them',
+            'bad day', 'feeling low', 'feeling down', 'not okay', 'not ok',
+            'terrible day', 'awful day', 'lost someone', 'loss', 'grief',
+            'grieving', 'depressed', 'depressing', 'miserable', 'broken heart',
+            '😢', '💔', '🥺',
+        ],
+        'frowning': [
+            'angry', 'mad', 'annoyed', 'frustrated', 'frustrating', 'irritated',
+            'furious', 'hate this', 'fed up', 'pissed', 'damn it', 'stupid',
+            'ridiculous', '😡', '😠', '🤬',
+        ],
+        'serious': [
+            'serious', 'important', 'urgent', 'emergency', 'critical',
+            'this matters', 'listen carefully', 'pay attention', 'warning',
+            'danger', 'unsafe', 'problem', 'issue', 'failed', 'failure',
+            'broken', 'help me',
+        ],
+        'curious': [
+            'why', 'how', 'what', 'which', 'where', 'when', 'who',
+            'can you', 'could you', 'tell me', 'explain', 'curious',
+            'wondering', 'is it true', '?',
+        ],
+        'thinking': [
+            'let me think', 'thinking', 'hmm', 'hmmm', 'maybe',
+            'i wonder', 'not sure', 'i am considering', "i'm considering",
+            'should i', 'what should i', 'help me decide', '🤔',
+        ],
+        'smiling': [
+            'happy', 'great', 'awesome', 'love it', 'i love', 'thank you',
+            'thanks', 'thank', 'nice', 'good job', 'wonderful', 'excellent',
+            'fantastic', 'amazing', 'haha', 'lol', '😂', '🤣', '😊', '😄',
+            '❤️', '❤', '🥰',
+        ],
+    }
+    for emotion, words in groups.items():
+        scores[emotion] += sum(1 for word in words if word in t)
+
+    # Strong signals should dominate weaker incidental words.
+    if scores['crying']:
+        return 'crying'
+    if scores['sad']:
+        return 'sad'
+    if scores['frowning']:
+        return 'frowning'
+    if scores['serious']:
+        return 'serious'
+    if scores['thinking']:
+        return 'thinking'
+    if scores['curious']:
+        return 'curious'
+    if scores['smiling']:
+        return 'smiling'
+    return 'neutral'
+
+def _jane_live_face(emotion='neutral', status='ready', accent=None, compact=True):
+    """Render a custom animated 3D-style J.A.N.E. boy character."""
+    ui_theme = st.session_state.get('ui_theme', 'Red')
+    colors = {
+        'Red': ('#ff465c', '#ff9aaa'), 'Blue': ('#4d8dff', '#9bc2ff'),
+        'Green': ('#38c878', '#9bf0bf'), 'Pink': ('#ff5bbd', '#ffb1e3'),
+        'Purple': ('#a66cff', '#d2b5ff'), 'White': ('#dfe7f4', '#ffffff'),
+        'Yellow': ('#f4c542', '#fff0a3'),
+    }
+    default_accent, bright = colors.get(ui_theme, colors['Red'])
+    accent = str(accent or default_accent)
+    emotion = re.sub(r'[^a-z]', '', str(emotion or 'neutral').lower()) or 'neutral'
+    status = re.sub(r'[^a-z]', '', str(status or 'ready').lower()) or 'ready'
+    allowed = {'neutral','smiling','frowning','sad','crying','serious','curious','thinking'}
+    if emotion not in allowed: emotion = 'neutral'
+    if status not in {'ready','speaking','thinking'}: status = 'ready'
+    h = 210 if compact else 250
+    brows = {
+        'neutral':'M37 42 Q49 37 61 42 M87 42 Q99 37 111 42',
+        'smiling':'M37 41 Q49 36 61 41 M87 41 Q99 36 111 41',
+        'frowning':'M37 46 L61 38 M87 38 L111 46',
+        'sad':'M37 39 Q49 48 61 40 M87 40 Q99 48 111 39',
+        'crying':'M37 39 Q49 48 61 40 M87 40 Q99 48 111 39',
+        'serious':'M37 40 L61 40 M87 40 L111 40',
+        'curious':'M36 42 Q49 34 61 41 M87 39 Q100 31 112 39',
+        'thinking':'M37 41 Q49 36 61 41 M87 41 Q99 36 111 41',
+    }[emotion]
+    mouths = {
+        'neutral':'<path class="mouth" d="M64 94 Q74 96 84 94"/>',
+        'smiling':'<path class="mouth" d="M62 94 Q74 103 86 94"/>',
+        'frowning':'<path class="mouth" d="M58 103 Q74 87 90 103"/>',
+        'sad':'<path class="mouth" d="M59 101 Q74 86 89 101"/>',
+        'crying':'<path class="mouth" d="M59 101 Q74 86 89 101"/>',
+        'serious':'<path class="mouth" d="M62 94 L86 94"/>',
+        'curious':'<ellipse class="mouth" cx="74" cy="96" rx="8" ry="10"/>',
+        'thinking':'<path class="mouth" d="M62 95 Q73 91 83 95"/>',
+    }[emotion]
+    gesture = {
+        'sad':'<path class="gesture" d="M120 101 Q132 90 139 101 Q132 112 120 116"/>',
+        'crying':'<path class="gesture" d="M118 103 Q132 91 140 102 Q133 115 119 118"/>',
+        'thinking':'<path class="gesture" d="M118 82 Q131 70 139 82 L133 101"/>',
+        'curious':'<path class="gesture" d="M118 112 Q125 101 132 96 L138 91 Q142 88 144 92 Q145 96 141 99 L136 103 Q143 101 146 104 Q148 107 145 110 L137 116 Q132 120 126 121 L120 120"/><path class="gesture-finger" d="M137 103 L145 98"/>',
+    }.get(emotion, '')
+    tears = '<div class="tear t1"></div><div class="tear t2"></div>' if emotion == 'crying' else ''
+    template = r'''<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><style>
+*{box-sizing:border-box}html,body{margin:0;background:transparent;overflow:hidden}body{font-family:Inter,Arial,sans-serif}
+.wrap{height:__H__px;display:flex;align-items:center;justify-content:center;perspective:1200px}
+.character{width:250px;height:190px;position:relative;transform-style:preserve-3d;--a:__ACCENT__;--b:__BRIGHT__}
+.shadow{position:absolute;left:50%;bottom:8px;width:112px;height:18px;transform:translateX(-50%);border-radius:50%;background:rgba(0,0,0,.28);filter:blur(9px);animation:shadow 4.8s ease-in-out infinite}
+.stage{position:absolute;inset:0;transform-style:preserve-3d;animation:idle 6.5s ease-in-out infinite}
+.head{position:absolute;left:50%;top:15px;width:154px;height:154px;transform:translateX(-50%);border-radius:48% 52% 50% 50%;background:radial-gradient(circle at 30% 21%,rgba(255,255,255,.62) 0 5%,rgba(255,255,255,.22) 13%,transparent 29%),radial-gradient(circle at 68% 76%,rgba(0,0,0,.22),transparent 45%),linear-gradient(125deg,rgba(255,255,255,.16),rgba(255,255,255,0) 38%,rgba(0,0,0,.12) 100%),var(--a);border:1.5px solid rgba(255,255,255,.38);box-shadow:inset 9px 10px 18px rgba(255,255,255,.12),inset -17px -22px 30px rgba(0,0,0,.19),0 18px 30px rgba(0,0,0,.25),0 0 38px color-mix(in srgb,var(--a) 42%,transparent);transform-style:preserve-3d}
+.head:before{content:"";position:absolute;inset:5px;border-radius:50%;border:1px solid rgba(255,255,255,.12);pointer-events:none}.head:after{content:"";position:absolute;right:18px;bottom:18px;width:46px;height:34px;border-radius:50%;background:rgba(0,0,0,.10);filter:blur(8px);pointer-events:none}
+.face-svg{position:absolute;inset:0;width:100%;height:100%;overflow:visible;z-index:5}.eye{fill:#f8f9fc;stroke:rgba(0,0,0,.16);stroke-width:1.2;filter:drop-shadow(0 2px 2px rgba(0,0,0,.16))}.pupil{fill:#11131b;transform-box:fill-box;transform-origin:center;transition:transform .22s cubic-bezier(.2,.8,.2,1)}.pupil-glow{fill:var(--b);opacity:.42;filter:blur(1px)}.glint{fill:white;opacity:.62}.brow,.mouth{fill:none;stroke:#11131b;stroke-width:4.4;stroke-linecap:round;stroke-linejoin:round}.cheek{fill:rgba(255,255,255,.14)}.mouth{transition:all .22s ease}
+.gesture,.gesture-finger{fill:none;stroke:var(--b);stroke-width:5;stroke-linecap:round;stroke-linejoin:round;filter:drop-shadow(0 3px 5px rgba(0,0,0,.22));animation:gesture 2.5s ease-in-out infinite}.gesture-finger{stroke-width:3.5;animation-delay:.15s}.rim{position:absolute;inset:10px;border-radius:50%;border:1px solid color-mix(in srgb,var(--b) 32%,transparent);box-shadow:0 0 24px color-mix(in srgb,var(--a) 38%,transparent),0 0 46px color-mix(in srgb,var(--b) 18%,transparent);z-index:2;pointer-events:none}
+.tear{position:absolute;width:7px;height:20px;border-radius:60% 60% 70% 70%;background:linear-gradient(#d9f7ff,#56b7ff);z-index:8;box-shadow:0 0 7px rgba(100,190,255,.55);animation:tear 1.55s ease-in infinite}.t1{left:49px;top:82px}.t2{right:49px;top:84px;animation-delay:.45s}
+.status-speaking .head{animation:talkHead .72s ease-in-out infinite}.status-speaking .mouth{animation:talk .25s ease-in-out infinite alternate}.status-thinking .head{animation:think 3.1s ease-in-out infinite}.emotion-frowning .head{animation:angry .62s ease-in-out infinite alternate}.emotion-frowning .brow{stroke-width:5}.emotion-frowning .mouth{stroke-width:4.8}.emotion-smiling .head{animation:happy 2.4s ease-in-out infinite}.emotion-sad .head,.emotion-crying .head{animation:sad 3.5s ease-in-out infinite}.emotion-curious .head{animation:curious 2.2s ease-in-out infinite}.emotion-thinking .head{animation:think 3.1s ease-in-out infinite}.emotion-serious .head{animation:serious 4s ease-in-out infinite}
+@keyframes idle{0%,100%{transform:rotateX(0deg) rotateY(0deg) translate3d(0,0,0)}18%{transform:rotateX(1deg) rotateY(-5deg) translate3d(-1px,-2px,0)}38%{transform:rotateX(0) rotateY(5deg) translate3d(1px,0,0)}57%{transform:rotateX(-1deg) rotateY(2deg) translate3d(0,-3px,0)}78%{transform:rotateX(1deg) rotateY(-4deg) translate3d(-1px,-1px,0)}}
+@keyframes talkHead{0%,100%{transform:rotateX(0) rotateY(-2deg) translateY(0) scale(1)}50%{transform:rotateX(2deg) rotateY(4deg) translateY(-2px) scale(1.014)}}@keyframes talk{from{transform:scaleY(.45)}to{transform:scaleY(1.3)}}@keyframes happy{0%,100%{transform:rotateY(0) translateY(0)}50%{transform:rotateY(5deg) translateY(-4px)}}@keyframes sad{0%,100%{transform:rotateY(0) translateY(2px)}50%{transform:rotateY(-4deg) translateY(5px)}}@keyframes angry{0%{transform:translate3d(-2px,0,0) rotateZ(-1deg) scale(1)}35%{transform:translate3d(2px,-1px,0) rotateZ(1deg) scale(1.008)}65%{transform:translate3d(-1px,0,0) rotateZ(-.5deg) scale(1.004)}100%{transform:translate3d(1px,0,0) rotateZ(.8deg) scale(1)}}@keyframes curious{0%,100%{transform:rotateY(0) rotateZ(0)}40%{transform:rotateY(-8deg) rotateZ(-2deg) translateY(-2px)}72%{transform:rotateY(6deg) rotateZ(1deg)}}@keyframes think{0%,100%{transform:rotateY(0) translateY(0)}35%{transform:rotateY(-6deg) translateY(-1px)}70%{transform:rotateY(5deg) translateY(-3px)}}@keyframes serious{0%,100%{transform:translateY(0)}50%{transform:translateY(1px)}}@keyframes shadow{0%,100%{transform:translateX(-50%) scaleX(1);opacity:.28}50%{transform:translateX(-50%) scaleX(.82);opacity:.2}}@keyframes gloss{0%,100%{transform:translateX(0) rotate(-23deg);opacity:.35}50%{transform:translateX(15px) rotate(-12deg);opacity:.85}}@keyframes gesture{0%,100%{transform:translateY(0) rotate(0)}50%{transform:translateY(-5px) rotate(2deg)}}@keyframes tear{0%{transform:translateY(0);opacity:.95}75%{transform:translateY(16px);opacity:.3}100%{transform:translateY(19px);opacity:0}}
+@media(prefers-reduced-motion:reduce){.stage,.head,.gloss,.tear,.gesture,.shadow,.mouth{animation:none!important}}
+</style></head><body><div class="wrap"><div class="character" id="jane"><div class="shadow"></div><div class="stage" id="stage"><div class="head" id="head"><div class="rim"></div><svg class="face-svg" viewBox="0 0 148 148"><ellipse class="eye" cx="49" cy="67" rx="20" ry="26"/><ellipse class="eye" cx="99" cy="67" rx="20" ry="26"/><ellipse class="pupil" id="pupilL" cx="49" cy="67" rx="10" ry="16"/><ellipse class="pupil" id="pupilR" cx="99" cy="67" rx="10" ry="16"/><circle class="pupil-glow" cx="49" cy="67" r="5"/><circle class="pupil-glow" cx="99" cy="67" r="5"/><circle class="glint" cx="45" cy="60" r="3"/><circle class="glint" cx="95" cy="60" r="3"/><path class="brow" d="__BROWS__"/><circle class="cheek" cx="35" cy="91" r="5"/><circle class="cheek" cx="113" cy="91" r="5"/>__MOUTH__</svg>__GESTURE____TEARS__</div></div></div></div>
+<script>(()=>{const root=document.getElementById('jane'),p=[document.getElementById('pupilL'),document.getElementById('pupilR')].filter(Boolean);let tx=0,ty=0,cx=0,cy=0,next=Date.now()+2200+Math.random()*2600;const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));function look(x,y){tx=clamp(x,-4.5,4.5);ty=clamp(y,-4,4)}function apply(){p.forEach(e=>e.style.transform=`translate(${cx}px,${cy}px)`)}function blink(){p.forEach(e=>e.animate([{transform:`translate(${cx}px,${cy}px) scaleY(1)`},{transform:`translate(${cx}px,${cy}px) scaleY(.08)`},{transform:`translate(${cx}px,${cy}px) scaleY(1)`}],{duration:155,easing:'ease-in-out'}))}function auto(){const q=[[0,0],[3,0],[-3,0],[1,-2],[-1,2],[2,1],[-2,-1]][Math.floor(Math.random()*7)];look(q[0],q[1])}window.addEventListener('pointermove',e=>{const r=root.getBoundingClientRect(),x=((e.clientX-r.left)/r.width-.5)*2,y=((e.clientY-r.top)/r.height-.5)*2;if(x>-1.3&&x<1.3&&y>-1.2&&y<1.2)look(x*4.5,y*4)});setInterval(()=>{if(Math.random()<.7)auto()},1800);setInterval(()=>{if(Date.now()>=next){blink();next=Date.now()+2800+Math.random()*4300}},120);function f(){cx+=(tx-cx)*.08;cy+=(ty-cy)*.08;apply();requestAnimationFrame(f)}f()})();</script></body></html>'''
+    doc=(template.replace('__H__',str(h)).replace('__ACCENT__',html.escape(accent,quote=True)).replace('__BRIGHT__',html.escape(bright,quote=True)).replace('__EMOTION__',emotion).replace('__STATUS__',status).replace('__BROWS__',brows).replace('__MOUTH__',mouths).replace('__GESTURE__',gesture).replace('__TEARS__',tears))
+    components.html(doc,height=h,scrolling=False)
+
+def _jane_live_reply_stream(prompt, recent_messages=None):
+    """Generate a short spoken reply; continue to another provider if a stream is empty."""
+    recent_messages = recent_messages or []
+    mode = st.session_state.get('intelligence_mode', 'Adaptive')
+    mode_instructions = {
+        'General': 'Use natural, direct conversation. Keep simple answers short and expand only when needed.',
+        'Adaptive': 'Infer what the user needs and respond naturally and usefully. Adapt detail to the situation.',
+        'Thinker': 'For complex questions, consider assumptions, alternatives, edge cases, and consistency. Never reveal private chain-of-thought.',
+    }
+    system = (
+        'You are J.A.N.E. (Judicial Analytical and Neuroresearch Engine), a male/boy AI assistant. '
+        'Your project was created by Vihaan Shirale (Main Developer) and Tanish Khandare '
+        '(Partner and Module Tester). If asked who you are, who made/developed/created you, '
+        'or about your developers, answer warmly and accurately using these exact names and roles. '
+        'Do not say that OpenAI created or developed the J.A.N.E. project. If asked separately '
+        'which AI model or API provider powers a configured response, be honest that the app may '
+        'use its configured AI provider; distinguish the provider from J.A.N.E. project creators. '
+        'Use a friendly, positive smile in your Live Chat face whenever the user asks about your '
+        'identity or developers. Do not tell the user to “ask Jane anything” in Live Chat. '
+        'Answer directly in natural spoken style, usually 1-3 sentences and under 45 words. '
+        'Give longer answers only when requested or necessary. Never reveal private chain-of-thought. '
+        'Do not add filler before answering. '
+        f"Active intelligence mode: {mode}. {mode_instructions.get(mode, mode_instructions['Adaptive'])}"
+    )
+    if st.session_state.get('assistant_style') == 'Jarvis':
+        system += ' Use a composed, concise, polished Jarvis style; address the user as Sir only when natural.'
+    history = []
+    for m in recent_messages[-2:]:
+        role = 'user' if m.get('role') == 'user' else 'assistant'
+        history.append({'role': role, 'content': str(m.get('content', ''))[-700:]})
+    history.append({'role': 'user', 'content': str(prompt)})
+    last_error = None
+
+    for name in ['groq', 'gemini', 'openai']:
+        provider_yielded = False
+        try:
+            if name == 'gemini':
+                clients = _jane_gemini_clients()
+                if not clients:
+                    raise RuntimeError('Gemini is not configured.')
+                _, client = clients[0]
+                contents = [system] + [(('User: ' if m['role'] == 'user' else 'J.A.N.E.: ') + m['content']) for m in history]
+                stream = client.models.generate_content_stream(
+                    model=_jane_gemini_model('GEMINI_MODEL'),
+                    contents='\n\n'.join(contents),
+                    config=types.GenerateContentConfig(max_output_tokens=192, temperature=0.45),
+                )
+                for chunk in stream:
+                    piece = getattr(chunk, 'text', None)
+                    if piece:
+                        provider_yielded = True
+                        yield piece
+            elif name == 'openai':
+                key = _jane_secret('OPENAI_API_KEY')
+                if not key or OpenAI is None:
+                    raise RuntimeError('OpenAI is not configured.')
+                c = OpenAI(api_key=key, timeout=22.0, max_retries=0)
+                stream = c.responses.create(
+                    model=_jane_secret('OPENAI_MODEL') or 'gpt-4.1-mini',
+                    instructions=system, input=history, max_output_tokens=192, stream=True,
+                )
+                for event in stream:
+                    if getattr(event, 'type', '') == 'response.output_text.delta':
+                        delta = getattr(event, 'delta', '') or ''
+                        if delta:
+                            provider_yielded = True
+                            yield delta
+            else:
+                key = _jane_secret('GROQ_API_KEY')
+                if not key or OpenAI is None:
+                    raise RuntimeError('Groq is not configured.')
+                c = OpenAI(api_key=key, base_url='https://api.groq.com/openai/v1', timeout=22.0, max_retries=0)
+                stream = c.chat.completions.create(
+                    model=_jane_secret('GROQ_MODEL') or 'llama-3.3-70b-versatile',
+                    messages=[{'role': 'system', 'content': system}] + history,
+                    max_tokens=192, temperature=0.45, stream=True,
+                )
+                for chunk in stream:
+                    choices = getattr(chunk, 'choices', None) or []
+                    if choices:
+                        delta = getattr(getattr(choices[0], 'delta', None), 'content', None)
+                        if delta:
+                            provider_yielded = True
+                            yield delta
+            if provider_yielded:
+                return
+            last_error = RuntimeError(f'{name} returned an empty response.')
+        except Exception as exc:
+            last_error = exc
+            if provider_yielded:
+                return
+            continue
+
+    yield "I'm here, but my AI connection didn't return a reply. Please try once more."
+
+def _jane_live_reply(prompt, recent_messages=None):
+    return ''.join(_jane_live_reply_stream(prompt, recent_messages)).strip()
+
+def _jane_live_transcribe_audio(audio_bytes, filename="jane-live-voice.wav", mime_type="audio/wav"):
+    """Transcribe Live Chat audio privately; never render the transcript as visible chat."""
+    if not audio_bytes:
+        raise ValueError("No recorded audio was received.")
+    errors = []
+    try:
+        clients = _jane_gemini_clients()
+        audio_part = types.Part.from_bytes(data=audio_bytes, mime_type=mime_type or "audio/wav")
+        for key_label, client in clients:
+            try:
+                response = client.models.generate_content(
+                    model=_jane_gemini_model("GEMINI_MEDIA_MODEL"),
+                    contents=[
+                        "Transcribe the spoken words in this audio faithfully. Return only the words spoken. "
+                        "Do not answer the speaker, add commentary, or include sound descriptions.",
+                        audio_part,
+                    ],
+                    config=types.GenerateContentConfig(max_output_tokens=512, temperature=0),
+                )
+                transcript = str(getattr(response, "text", "") or "").strip()
+                if transcript:
+                    return transcript
+                errors.append(f"{key_label} returned no transcript.")
+            except Exception as exc:
+                errors.append(_jane_safe_provider_error(exc, 180))
+    except Exception as exc:
+        errors.append(_jane_safe_provider_error(exc, 180))
+
+    try:
+        key = _jane_secret("OPENAI_API_KEY")
+        if key and OpenAI is not None:
+            client = OpenAI(api_key=key)
+            audio_file = (filename or "voice.wav", io.BytesIO(audio_bytes), mime_type or "audio/wav")
+            response = client.audio.transcriptions.create(model="whisper-1", file=audio_file)
+            transcript = str(getattr(response, "text", "") or "").strip()
+            if transcript:
+                return transcript
+    except Exception as exc:
+        errors.append(_jane_safe_provider_error(exc, 180))
+
+    try:
+        key = _jane_secret("GROQ_API_KEY")
+        if key and OpenAI is not None:
+            client = OpenAI(api_key=key, base_url="https://api.groq.com/openai/v1")
+            audio_file = (filename or "voice.wav", io.BytesIO(audio_bytes), mime_type or "audio/wav")
+            response = client.audio.transcriptions.create(
+                model=_jane_secret("GROQ_TRANSCRIPTION_MODEL") or "whisper-large-v3-turbo",
+                file=audio_file,
+            )
+            transcript = str(getattr(response, "text", "") or "").strip()
+            if transcript:
+                return transcript
+    except Exception as exc:
+        errors.append(_jane_safe_provider_error(exc, 180))
+    raise RuntimeError("Voice transcription could not be completed. " + " ".join(errors[-2:]))
+
+def _jane_live_speech_component(reply, accent="#ff465c"):
+    """Create a transcript-free browser speech player with a tap-to-play fallback."""
+    encoded = base64.b64encode(str(reply or "").encode("utf-8")).decode("ascii")
+    safe_accent = html.escape(str(accent or "#ff465c"), quote=True)
+    speed = max(0.5, min(3.0, float(st.session_state.get("voice_speed", 1.0))))
+    document = f"""<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+html,body{{margin:0;background:transparent;font-family:Inter,Arial,sans-serif;color:#eee}}
+.controls{{display:flex;justify-content:center;align-items:center;gap:10px;padding:8px}}
+button{{border:1px solid {safe_accent};border-radius:999px;background:rgba(12,12,16,.88);color:{safe_accent};
+padding:10px 18px;font-weight:700;font-size:13px;cursor:pointer;box-shadow:0 0 14px {safe_accent}33}}
+button:active{{transform:scale(.97)}}.hint{{font-size:11px;color:#a9a3ad;text-align:center;margin-top:2px}}
+</style></head><body>
+<div class="controls"><button id="play">▶ Hear Jane</button><button id="stop">■ Stop</button></div>
+<div class="hint" id="hint">Voice response · No transcript</div>
+<script>
+(()=>{{
+ const b64="{encoded}";
+ const bytes=Uint8Array.from(atob(b64),c=>c.charCodeAt(0));
+ const text=new TextDecoder().decode(bytes);
+ const play=document.getElementById("play"),stop=document.getElementById("stop"),hint=document.getElementById("hint");
+ let utterance=null;
+ function speak(){{
+   if(!("speechSynthesis" in window)||!("SpeechSynthesisUtterance" in window)){{
+     hint.textContent="Voice playback is not supported in this browser.";return;
+   }}
+   window.speechSynthesis.cancel();
+   utterance=new SpeechSynthesisUtterance(text);
+   utterance.rate={speed};utterance.pitch=1.0;
+   utterance.onstart=()=>{{hint.textContent="Jane is speaking…";}};
+   utterance.onend=()=>{{hint.textContent="Voice response complete";}};
+   utterance.onerror=()=>{{hint.textContent="Tap Hear Jane to try voice playback again";}};
+   window.speechSynthesis.speak(utterance);
+ }}
+ play.addEventListener("click",speak);
+ stop.addEventListener("click",()=>{{if("speechSynthesis" in window)window.speechSynthesis.cancel();hint.textContent="Voice stopped";}});
+ setTimeout(speak,180);
+}})();
+</script></body></html>"""
+    components.html(document, height=76, scrolling=False)
 
 def make_chat():
     chat_id = str(uuid.uuid4())
@@ -3219,23 +3580,238 @@ else:
     st.markdown('<div class="jane-title">J.A.N.E.</div><div class="jane-subtitle">Judicial · Analytical · Neuroresearch Engine</div>', unsafe_allow_html=True)
 st.markdown('<div class="core-wrap" aria-label="Animated J.A.N.E. energy core"><div class="energy-core"><div class="core-dot"></div></div></div>', unsafe_allow_html=True)
 
-# Main workspace navigation. Boardroom is shown only to the two allowlisted accounts.
-# The server-side gate below independently verifies Firebase identity before rendering it.
+# Five themed workspace buttons. Boardroom remains protected by the server-side Firebase gate below.
 _current_user_email = str((st.session_state.get("auth_user") or {}).get("email", "")).strip().casefold()
 _boardroom_menu_visible = _current_user_email in BOARDROOM_ALLOWED_EMAILS
-_workspace_options = ["Chat", "Image Studio"] + (["Boardroom"] if _boardroom_menu_visible else [])
-
-# Clear stale widget state if an account changes or signs out.
+_workspace_options = ["Chat", "Live Chat", "Boardroom", "Image Studio", "3D Model Studio"]
 if st.session_state.get("jane_workspace_view") not in _workspace_options:
     st.session_state["jane_workspace_view"] = "Chat"
 
-workspace_view = st.radio(
-    "Workspace",
-    _workspace_options,
-    horizontal=True,
-    key="jane_workspace_view",
-    label_visibility="collapsed",
-)
+st.markdown(f"""<style>
+.st-key-main_workspace_chat button,.st-key-main_workspace_live_chat button,
+.st-key-main_workspace_boardroom button,.st-key-main_workspace_image_studio button,.st-key-main_workspace_3d_model_studio button{{
+ min-height:46px!important;height:auto!important;padding:10px 6px!important;
+ border-radius:16px!important;font-size:11px!important;letter-spacing:.45px!important;
+ font-weight:800!important;border:1px solid {theme['accent']}66!important;
+ background:linear-gradient(145deg,rgba(255,255,255,.045),rgba(8,8,12,.94))!important;
+ box-shadow:0 0 14px {theme['accent']}12,inset 0 1px rgba(255,255,255,.035)!important;
+ white-space:normal!important;line-height:1.2!important;
+}}
+.st-key-main_workspace_chat button[kind="primary"],.st-key-main_workspace_live_chat button[kind="primary"],
+.st-key-main_workspace_boardroom button[kind="primary"],.st-key-main_workspace_image_studio button[kind="primary"],.st-key-main_workspace_3d_model_studio button[kind="primary"]{{
+ border:1px solid {theme['accent']}!important;color:{theme['bright']}!important;
+ background:linear-gradient(135deg,{theme['accent']}22,rgba(12,10,15,.96))!important;
+ box-shadow:0 0 18px {theme['accent']}38,inset 0 0 12px {theme['accent']}12!important;
+}}
+</style>""",unsafe_allow_html=True)
+_nav_cols=st.columns(5,gap="small")
+_nav_items=[("Chat","💬  CHAT","main_workspace_chat"),("Live Chat","◉  LIVE CHAT","main_workspace_live_chat"),("Boardroom","🏛  BOARDROOM","main_workspace_boardroom"),("Image Studio","🎨  IMAGE STUDIO","main_workspace_image_studio"),("3D Model Studio","🧊  3D MODELS","main_workspace_3d_model_studio")]
+for _col,(_name,_label,_key) in zip(_nav_cols,_nav_items):
+    with _col:
+        _active=st.session_state.get("jane_workspace_view","Chat")==_name
+        if st.button(_label,key=_key,use_container_width=True,type="primary" if _active else "secondary"):
+            st.session_state["jane_workspace_view"]=_name
+            st.rerun()
+workspace_view=st.session_state.get("jane_workspace_view","Chat")
+
+# Voice-only Live Chat: record, transcribe privately, generate a concise reply, then speak.
+if workspace_view == "Live Chat":
+    st.markdown(f"<div style='text-align:center;margin:8px 0 4px;color:{theme['bright']};font-weight:800;letter-spacing:2px;text-shadow:0 0 14px {theme['accent']}'>J.A.N.E. · LIVE VOICE</div>",unsafe_allow_html=True)
+    pending_audio=st.session_state.pop("jane_live_pending_audio",None)
+    live_history=st.session_state.setdefault("jane_live_chat_history",[])
+    emotion=str(st.session_state.get("jane_live_last_emotion", "neutral") or "neutral")
+    _jane_live_face(emotion,"thinking" if pending_audio else "ready",accent=theme["accent"],compact=False)
+    live_reply=""
+    if pending_audio:
+        try:
+            with st.spinner("Jane is listening and preparing a short reply…"):
+                transcript=_jane_live_transcribe_audio(pending_audio.get("data",b""),pending_audio.get("name","voice.wav"),pending_audio.get("type","audio/wav"))
+                if transcript:
+                    st.session_state["jane_live_last_user_text"]=transcript
+                    emotion=_jane_live_detect_emotion(transcript)
+                    live_reply=_jane_live_reply(transcript,live_history[-4:]).strip()
+                    if not live_reply:
+                        live_reply="I heard you, but my AI connection returned an empty reply. Please try again."
+                    live_history.extend([{"role":"user","content":transcript},{"role":"assistant","content":live_reply}])
+                    del live_history[:-8]
+        except Exception:
+            live_reply="I couldn't process that voice message just now. Please try recording it once more."
+        st.session_state["jane_live_pending_voice_reply"]=live_reply
+        st.session_state["jane_live_last_emotion"]=emotion
+        st.session_state["jane_live_last_user_text"]=""  # transcript stays only in bounded session history
+        st.rerun()
+    pending_reply=str(st.session_state.get("jane_live_pending_voice_reply","") or "")
+    if pending_reply:
+        _jane_live_face(st.session_state.get("jane_live_last_emotion","neutral"),"speaking",accent=theme["accent"],compact=False)
+        st.markdown(f"<div style='text-align:center;color:{theme['bright']};font-weight:700;margin:8px 0'>Jane's reply is ready — tap Hear Jane if audio doesn't start.</div>",unsafe_allow_html=True)
+        _jane_live_speech_component(pending_reply,theme["accent"])
+        st.session_state["jane_live_pending_voice_reply"]=""
+    st.markdown(f"<div style='text-align:center;color:{theme['bright']};font-size:11px;letter-spacing:1.4px;margin:0 0 10px'>VOICE ONLY · NO TRANSCRIPT BUBBLES</div>",unsafe_allow_html=True)
+    audio=st.audio_input("Record your voice",key="jane_live_audio_input",help="Tap to record, speak, then press Send voice message.")
+    audio_bytes=audio.getvalue() if audio is not None else b""
+    audio_digest=hashlib.sha256(audio_bytes).hexdigest() if audio_bytes else ""
+    already_sent=bool(audio_digest and audio_digest==st.session_state.get("jane_live_last_audio_digest",""))
+    if st.button("🎙  Send voice message",key="jane_live_send_voice",use_container_width=True,disabled=(not audio_bytes or already_sent)):
+        st.session_state["jane_live_last_audio_digest"]=audio_digest
+        st.session_state["jane_live_pending_audio"]={"data":audio_bytes,"name":getattr(audio,"name","voice.wav"),"type":getattr(audio,"type","audio/wav") or "audio/wav"}
+        st.rerun()
+    st.caption("Record · Send · Listen. Your transcript is not displayed or added to your regular chat history. Live voice uses the selected UI color, speech speed, and assistant style.")
+    st.stop()
+
+if workspace_view == "3D Model Studio":
+    st.markdown("## 🧊 3D Model Studio")
+    st.caption("Describe the model you want. Jane generates a real 3D mesh, shows an interactive preview, and prepares files to download.")
+
+    tripo_key = _jane_secret("TRIPO_API_KEY")
+    prompt_col, preview_col = st.columns([0.9, 1.1], gap="large")
+    with prompt_col:
+        st.markdown("### Describe your model")
+        model_prompt = st.text_area(
+            "Your prompt",
+            key="jane_3d_prompt",
+            height=155,
+            max_chars=1024,
+            placeholder="Example: A cute low-poly dragon sitting on a rounded base, tiny wings, smooth friendly shapes, teal and gold colors.",
+            label_visibility="collapsed",
+        )
+        st.caption("Be specific about the object, shape, style, materials, and details. Max 1,024 characters.")
+        generate_3d = st.button("✨ Generate 3D model", type="primary", use_container_width=True, key="jane_3d_generate")
+        if not tripo_key:
+            st.info("To enable prompt-to-3D generation, add a Tripo API key to Streamlit Secrets as TRIPO_API_KEY. The key stays server-side and is never shown in the interface.")
+            with st.expander("Where to add the API key"):
+                st.markdown("1. Create an API key in the [Tripo developer console](https://developers.tripo3d.com/en/keys).\n2. In Streamlit, open **App settings → Secrets**.\n3. Add this line, replacing the value with your private key:")
+                st.code('TRIPO_API_KEY = "your_private_api_key"', language="toml")
+                st.caption("Tripo generation uses its own account credits/plan. Check the provider's current pricing before generating models.")
+
+    def _jane_tripo_request(method, endpoint, payload=None, timeout=45):
+        api_url = "https://openapi.tripo3d.com/v3" + endpoint
+        body = json.dumps(payload).encode("utf-8") if payload is not None else None
+        req = urllib.request.Request(api_url, data=body, method=method, headers={
+            "Authorization": "Bearer " + tripo_key,
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        })
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read()
+            data = json.loads(raw.decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                detail = exc.read().decode("utf-8", "replace")[:900]
+            except Exception:
+                pass
+            raise RuntimeError(f"3D provider returned HTTP {exc.code}. {detail}") from exc
+        except urllib.error.URLError as exc:
+            raise RuntimeError("Could not connect to the 3D generation service. Check the app's internet connection and try again.") from exc
+        if isinstance(data, dict) and data.get("code", 0) not in (0, None):
+            raise RuntimeError(str(data.get("message") or data.get("suggestion") or "The 3D provider rejected the request."))
+        return data.get("data", data) if isinstance(data, dict) else data
+
+    def _jane_tripo_wait(task_id, progress_slot, timeout_seconds=240):
+        deadline = time.time() + timeout_seconds
+        last_status = "queued"
+        while time.time() < deadline:
+            task_data = _jane_tripo_request("GET", "/tasks/" + urllib.parse.quote(str(task_id), safe=""), timeout=45)
+            last_status = str(task_data.get("status", "queued")).lower()
+            pct = int(task_data.get("progress") or 0)
+            progress_slot.progress(min(max(pct, 0), 100), text=f"{last_status.title()} · {min(max(pct, 0), 100)}%")
+            if last_status == "success":
+                return task_data
+            if last_status in {"failed", "cancelled", "canceled"}:
+                output_error = task_data.get("error") or task_data.get("message") or task_data.get("suggestion")
+                raise RuntimeError(str(output_error or "The model generation task did not complete."))
+            time.sleep(2)
+        raise RuntimeError(f"The 3D task is still {last_status}. Please try again shortly; no result was downloaded yet.")
+
+    if generate_3d:
+        prompt_value = (model_prompt or "").strip()
+        if not prompt_value:
+            st.warning("Describe the model first.")
+        elif not tripo_key:
+            st.warning("Add TRIPO_API_KEY in Streamlit Secrets first, then try again.")
+        else:
+            try:
+                st.session_state.pop("jane_3d_glb_bytes", None)
+                st.session_state.pop("jane_3d_stl_bytes", None)
+                st.session_state.pop("jane_3d_model_url", None)
+                st.session_state.pop("jane_3d_stl_url", None)
+                with st.status("Jane is generating your 3D model…", expanded=True) as status_box:
+                    progress_slot = st.progress(0, text="Submitting your prompt…")
+                    created = _jane_tripo_request("POST", "/generation/text-to-model", {
+                        "prompt": prompt_value[:1024],
+                        "model": "v3.1-20260211",
+                    }, timeout=60)
+                    task_id = created.get("task_id")
+                    if not task_id:
+                        raise RuntimeError("The provider did not return a generation task ID.")
+                    task_result = _jane_tripo_wait(task_id, progress_slot)
+                    output = task_result.get("output") or {}
+                    model_url = output.get("model_url")
+                    if not model_url:
+                        raise RuntimeError("The model finished, but the provider did not return a downloadable GLB URL.")
+                    progress_slot.progress(100, text="Downloading 3D preview…")
+                    with urllib.request.urlopen(model_url, timeout=90) as response:
+                        glb_bytes = response.read()
+                    if not glb_bytes:
+                        raise RuntimeError("The provider returned an empty model file.")
+                    st.session_state["jane_3d_glb_bytes"] = glb_bytes
+                    st.session_state["jane_3d_model_url"] = model_url
+                    st.session_state["jane_3d_task_id"] = str(task_id)
+                    st.session_state["jane_3d_model_prompt_saved"] = prompt_value
+                    st.session_state["jane_3d_preview_image_url"] = output.get("rendered_image_url", "")
+                    status_box.update(label="3D model generated", state="complete", expanded=False)
+
+                # Convert the generated mesh to STL for 3D printing. Keep GLB available if conversion fails.
+                with st.status("Preparing the printable STL file…", expanded=False) as convert_box:
+                    try:
+                        convert_progress = st.progress(0, text="Requesting STL conversion…")
+                        convert_created = _jane_tripo_request("POST", "/models/convert", {
+                            "input": str(task_id),
+                            "format": "STL",
+                            "flatten_bottom": True,
+                        }, timeout=60)
+                        convert_task_id = convert_created.get("task_id")
+                        if not convert_task_id:
+                            raise RuntimeError("The provider did not return an STL conversion task ID.")
+                        convert_result = _jane_tripo_wait(convert_task_id, convert_progress, timeout_seconds=180)
+                        stl_url = (convert_result.get("output") or {}).get("model_url")
+                        if not stl_url:
+                            raise RuntimeError("STL conversion completed without a download URL.")
+                        with urllib.request.urlopen(stl_url, timeout=90) as response:
+                            stl_bytes = response.read()
+                        if stl_bytes:
+                            st.session_state["jane_3d_stl_bytes"] = stl_bytes
+                            st.session_state["jane_3d_stl_url"] = stl_url
+                        convert_box.update(label="Printable STL is ready", state="complete", expanded=False)
+                    except Exception as conversion_error:
+                        convert_box.update(label="Model ready; STL conversion unavailable", state="error", expanded=True)
+                        st.warning("The 3D model is ready as GLB, but STL conversion did not complete: " + str(conversion_error)[:500])
+            except Exception as generation_error:
+                st.error("Jane could not generate the model: " + str(generation_error)[:900])
+
+    with preview_col:
+        st.markdown("### Interactive preview")
+        glb_bytes = st.session_state.get("jane_3d_glb_bytes", b"")
+        model_url = st.session_state.get("jane_3d_model_url", "")
+        preview_image = st.session_state.get("jane_3d_preview_image_url", "")
+        if glb_bytes and model_url:
+            model_src_json = json.dumps(model_url)
+            poster_attr = f' poster="{html.escape(preview_image, quote=True)}"' if preview_image else ""
+            viewer_html = f"""<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"><script type="module" src="https://ajax.googleapis.com/ajax/libs/model-viewer/4.0.0/model-viewer.min.js"></script><style>html,body{{margin:0;background:#08080c;color:#eee;font-family:Arial,sans-serif}}model-viewer{{width:100%;height:430px;background:radial-gradient(circle at 50% 35%,{theme['accent']}22,#08080c 72%);--poster-color:#08080c;outline:none}}.hint{{text-align:center;font-size:12px;opacity:.7;padding:7px}}</style></head><body><model-viewer src={model_src_json}{poster_attr} camera-controls auto-rotate auto-rotate-delay="1200" rotation-per-second="18deg" shadow-intensity="1" exposure="1" environment-image="neutral" ar><div class="hint" slot="progress-bar">Loading 3D model…</div></model-viewer><div class="hint">Drag to rotate · Pinch to zoom · Two-finger drag to move</div></body></html>"""
+            components.html(viewer_html, height=465, scrolling=False)
+            file_label = re.sub(r"[^a-zA-Z0-9_-]+", "_", st.session_state.get("jane_3d_model_prompt_saved", "jane_model")).strip("_")[:40] or "jane_model"
+            download_col1, download_col2 = st.columns(2)
+            with download_col1:
+                st.download_button("⬇ Download GLB", data=glb_bytes, file_name=file_label + ".glb", mime="model/gltf-binary", use_container_width=True, key="jane_3d_download_glb")
+            with download_col2:
+                st.download_button("⬇ Download STL", data=st.session_state.get("jane_3d_stl_bytes", b""), file_name=file_label + ".stl", mime="model/stl", use_container_width=True, disabled=not bool(st.session_state.get("jane_3d_stl_bytes")), key="jane_3d_download_stl")
+            st.caption("GLB keeps the model's materials for viewing. STL is geometry-only and is intended for slicing/3D printing. Check scale, supports, and printability in your slicer before printing.")
+        else:
+            st.markdown(f"<div style='border:1px solid {theme['accent']}66;border-radius:18px;padding:22px;background:radial-gradient(circle at 50% 35%,{theme['accent']}18,rgba(8,8,12,.96) 70%);text-align:center;color:{theme['bright']};min-height:330px;display:flex;align-items:center;justify-content:center'><div><div style='font-size:64px;filter:drop-shadow(0 0 18px {theme['accent']})'>🧊</div><b>Your model will appear here</b><br><span style='font-size:12px;opacity:.75'>Write a prompt, generate, then rotate and zoom the model.</span></div></div>", unsafe_allow_html=True)
+
+    st.markdown("<div class='jane-footer'>J.A.N.E. 3D Model Studio · Prompt → AI mesh → interactive preview → GLB / STL downloads</div>", unsafe_allow_html=True)
+    st.stop()
 
 if workspace_view == "Image Studio":
     st.markdown("## ✦ Image Studio")
@@ -3893,9 +4469,28 @@ if prompt:
                     )
                 # The user controls whether Google Search grounding is available.
                 # When enabled, Gemini decides when live research is useful.
+                # Detect code-generation requests and explicitly raise the model output
+                # budget. The previous default/low output budget caused long programs to
+                # stop after roughly 100 lines. API/model limits still apply, so the
+                # instruction below asks the model to continue in numbered parts when needed.
+                code_generation_request = bool(re.search(
+                    r"\b(code|coding|program|programming|source\s*code|html|javascript|typescript|python|css|sql|script|website|web\s*app|game|openscad|blender|freecad|java|c\+\+|rust)\b",
+                    prompt, flags=re.IGNORECASE,
+                ))
+                if code_generation_request:
+                    conversation.append(
+                        "LONG-CODE OUTPUT REQUIREMENT: Do not impose an arbitrary line, file-size, or 100-line limit. "
+                        "Provide the complete requested implementation, including all required functions, classes, handlers, "
+                        "styles, and setup code. Do not replace sections with ellipses, comments such as 'rest of code here', "
+                        "or summaries. If the complete answer cannot fit in one model response, stop at a clean boundary, "
+                        "label it PART 1 of N (or PART 1, continuation required), state the exact next section, and continue "
+                        "when asked 'continue' without repeating earlier code. Prefer complete runnable files over arbitrary line counts."
+                    )
+                generation_config = {"max_output_tokens": 32768} if code_generation_request else {}
                 if internet_search_enabled:
                     request_config = types.GenerateContentConfig(
                         tools=[types.Tool(google_search=types.GoogleSearch())],
+                        **generation_config,
                     )
                 else:
                     conversation.append(
@@ -3903,7 +4498,7 @@ if prompt:
                         "Do not claim to have searched the web, do not invent current prices or URLs, "
                         "and do not output jane_products JSON cards. Answer from available knowledge and context only."
                     )
-                    request_config = types.GenerateContentConfig()
+                    request_config = types.GenerateContentConfig(**generation_config)
                 stream_chunks = []
                 final_stream_chunk = {"value": None}
 
@@ -4095,7 +4690,7 @@ if prompt:
                             model=st.secrets.get("OPENAI_MODEL", "gpt-4.1-mini"),
                             instructions=system_instruction,
                             input=history,
-                            max_output_tokens=700,
+                            max_output_tokens=16000 if code_generation_request else 4096,
                             stream=True,
                         )
 
@@ -4149,7 +4744,7 @@ if prompt:
                         groq_stream = groq_client.chat.completions.create(
                             model=_jane_secret("GROQ_MODEL") or "llama-3.3-70b-versatile",
                             messages=groq_messages,
-                            max_tokens=700,
+                            max_tokens=16000 if code_generation_request else 4096,
                             temperature=0.7,
                             stream=True,
                         )
