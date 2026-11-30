@@ -3660,51 +3660,157 @@ if workspace_view == "Live Chat":
 
 if workspace_view == "3D Model Studio":
     st.markdown("## 🧊 3D Model Studio")
-    st.caption("Build a dimensioned starter model and download editable OpenSCAD source. AI text-to-mesh generation is the next integration milestone.")
+    st.caption("Describe the model you want. Jane generates a real 3D mesh, shows an interactive preview, and prepares files to download.")
 
-    model_types = ["Phone stand", "Keychain tag", "Desk organizer", "Storage box"]
-    model_col, preview_col = st.columns([1.05, 0.95], gap="large")
-    with model_col:
-        with st.form("jane_3d_model_form", clear_on_submit=False):
-            model_type = st.selectbox("Starter model", model_types, key="jane_3d_model_type")
-            model_prompt = st.text_input("Model description / label", key="jane_3d_model_prompt", placeholder="Example: Minimal phone stand with my initials")
-            dim1, dim2 = st.columns(2)
-            with dim1:
-                model_width = st.slider("Width (mm)", 25, 180, 80, key="jane_3d_width")
-                model_depth = st.slider("Depth (mm)", 20, 160, 70, key="jane_3d_depth")
-            with dim2:
-                model_height = st.slider("Height (mm)", 15, 180, 100, key="jane_3d_height")
-                model_thickness = st.slider("Wall / part thickness (mm)", 2, 15, 5, key="jane_3d_thickness")
-            model_submit = st.form_submit_button("⚙️ Build starter model", use_container_width=True)
+    tripo_key = _jane_secret("TRIPO_API_KEY")
+    prompt_col, preview_col = st.columns([0.9, 1.1], gap="large")
+    with prompt_col:
+        st.markdown("### Describe your model")
+        model_prompt = st.text_area(
+            "Your prompt",
+            key="jane_3d_prompt",
+            height=155,
+            max_chars=1024,
+            placeholder="Example: A cute low-poly dragon sitting on a rounded base, tiny wings, smooth friendly shapes, teal and gold colors.",
+            label_visibility="collapsed",
+        )
+        st.caption("Be specific about the object, shape, style, materials, and details. Max 1,024 characters.")
+        generate_3d = st.button("✨ Generate 3D model", type="primary", use_container_width=True, key="jane_3d_generate")
+        if not tripo_key:
+            st.info("To enable prompt-to-3D generation, add a Tripo API key to Streamlit Secrets as TRIPO_API_KEY. The key stays server-side and is never shown in the interface.")
+            with st.expander("Where to add the API key"):
+                st.markdown("1. Create an API key in the [Tripo developer console](https://developers.tripo3d.com/en/keys).\n2. In Streamlit, open **App settings → Secrets**.\n3. Add this line, replacing the value with your private key:")
+                st.code('TRIPO_API_KEY = "your_private_api_key"', language="toml")
+                st.caption("Tripo generation uses its own account credits/plan. Check the provider's current pricing before generating models.")
 
-    if model_submit:
-        safe_label = re.sub(r"[^a-zA-Z0-9_-]+", "_", model_prompt.strip()).strip("_")[:36] or model_type.lower().replace(" ", "_")
-        w, d, h, t = map(float, (model_width, model_depth, model_height, model_thickness))
-        if model_type == "Phone stand":
-            scad = f'''// J.A.N.E. 3D Model Studio — parametric phone stand\n// Units: millimeters. Open in OpenSCAD, press F6, then File > Export > Export as STL.\nwidth={w}; depth={d}; height={h}; thickness={t};\nunion() {{\n  cube([width, depth, thickness]);\n  translate([0, depth-thickness, thickness]) rotate([18,0,0]) cube([width, thickness, height-thickness]);\n  translate([0, thickness, thickness]) cube([width, thickness*1.5, thickness*2]);\n}}\n'''
-        elif model_type == "Keychain tag":
-            scad = f'''// J.A.N.E. 3D Model Studio — parametric keychain tag\n// Units: millimeters. Open in OpenSCAD, press F6, then export STL.\nwidth={w}; depth={max(20.0,d/2)}; thickness={t}; hole_d=5;\ndifference() {{\n  cube([width, depth, thickness]);\n  translate([min(width/2,10), depth/2, -0.1]) cylinder(h=thickness+0.2, d=hole_d, $fn=48);\n}}\n'''
-        elif model_type == "Desk organizer":
-            scad = f'''// J.A.N.E. 3D Model Studio — hollow desk organizer\n// Units: millimeters. Open in OpenSCAD, press F6, then export STL.\nwidth={w}; depth={d}; height={h}; wall={t};\ndifference() {{\n  cube([width,depth,height]);\n  translate([wall,wall,wall]) cube([max(1,width-2*wall),max(1,depth-2*wall),height]);\n}}\n'''
+    def _jane_tripo_request(method, endpoint, payload=None, timeout=45):
+        api_url = "https://openapi.tripo3d.com/v3" + endpoint
+        body = json.dumps(payload).encode("utf-8") if payload is not None else None
+        req = urllib.request.Request(api_url, data=body, method=method, headers={
+            "Authorization": "Bearer " + tripo_key,
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        })
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read()
+            data = json.loads(raw.decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                detail = exc.read().decode("utf-8", "replace")[:900]
+            except Exception:
+                pass
+            raise RuntimeError(f"3D provider returned HTTP {exc.code}. {detail}") from exc
+        except urllib.error.URLError as exc:
+            raise RuntimeError("Could not connect to the 3D generation service. Check the app's internet connection and try again.") from exc
+        if isinstance(data, dict) and data.get("code", 0) not in (0, None):
+            raise RuntimeError(str(data.get("message") or data.get("suggestion") or "The 3D provider rejected the request."))
+        return data.get("data", data) if isinstance(data, dict) else data
+
+    def _jane_tripo_wait(task_id, progress_slot, timeout_seconds=240):
+        deadline = time.time() + timeout_seconds
+        last_status = "queued"
+        while time.time() < deadline:
+            task_data = _jane_tripo_request("GET", "/tasks/" + urllib.parse.quote(str(task_id), safe=""), timeout=45)
+            last_status = str(task_data.get("status", "queued")).lower()
+            pct = int(task_data.get("progress") or 0)
+            progress_slot.progress(min(max(pct, 0), 100), text=f"{last_status.title()} · {min(max(pct, 0), 100)}%")
+            if last_status == "success":
+                return task_data
+            if last_status in {"failed", "cancelled", "canceled"}:
+                output_error = task_data.get("error") or task_data.get("message") or task_data.get("suggestion")
+                raise RuntimeError(str(output_error or "The model generation task did not complete."))
+            time.sleep(2)
+        raise RuntimeError(f"The 3D task is still {last_status}. Please try again shortly; no result was downloaded yet.")
+
+    if generate_3d:
+        prompt_value = (model_prompt or "").strip()
+        if not prompt_value:
+            st.warning("Describe the model first.")
+        elif not tripo_key:
+            st.warning("Add TRIPO_API_KEY in Streamlit Secrets first, then try again.")
         else:
-            scad = f'''// J.A.N.E. 3D Model Studio — hollow storage box with open top\n// Units: millimeters. Open in OpenSCAD, press F6, then export STL.\nwidth={w}; depth={d}; height={h}; wall={t};\ndifference() {{\n  cube([width,depth,height]);\n  translate([wall,wall,wall]) cube([max(1,width-2*wall),max(1,depth-2*wall),height]);\n}}\n'''
-        st.session_state["jane_3d_generated_scad"] = scad
-        st.session_state["jane_3d_generated_filename"] = safe_label + ".scad"
-        st.session_state["jane_3d_generated_model_type"] = model_type
+            try:
+                st.session_state.pop("jane_3d_glb_bytes", None)
+                st.session_state.pop("jane_3d_stl_bytes", None)
+                st.session_state.pop("jane_3d_model_url", None)
+                st.session_state.pop("jane_3d_stl_url", None)
+                with st.status("Jane is generating your 3D model…", expanded=True) as status_box:
+                    progress_slot = st.progress(0, text="Submitting your prompt…")
+                    created = _jane_tripo_request("POST", "/generation/text-to-model", {
+                        "prompt": prompt_value[:1024],
+                        "model": "v3.1-20260211",
+                    }, timeout=60)
+                    task_id = created.get("task_id")
+                    if not task_id:
+                        raise RuntimeError("The provider did not return a generation task ID.")
+                    task_result = _jane_tripo_wait(task_id, progress_slot)
+                    output = task_result.get("output") or {}
+                    model_url = output.get("model_url")
+                    if not model_url:
+                        raise RuntimeError("The model finished, but the provider did not return a downloadable GLB URL.")
+                    progress_slot.progress(100, text="Downloading 3D preview…")
+                    with urllib.request.urlopen(model_url, timeout=90) as response:
+                        glb_bytes = response.read()
+                    if not glb_bytes:
+                        raise RuntimeError("The provider returned an empty model file.")
+                    st.session_state["jane_3d_glb_bytes"] = glb_bytes
+                    st.session_state["jane_3d_model_url"] = model_url
+                    st.session_state["jane_3d_task_id"] = str(task_id)
+                    st.session_state["jane_3d_model_prompt_saved"] = prompt_value
+                    st.session_state["jane_3d_preview_image_url"] = output.get("rendered_image_url", "")
+                    status_box.update(label="3D model generated", state="complete", expanded=False)
+
+                # Convert the generated mesh to STL for 3D printing. Keep GLB available if conversion fails.
+                with st.status("Preparing the printable STL file…", expanded=False) as convert_box:
+                    try:
+                        convert_progress = st.progress(0, text="Requesting STL conversion…")
+                        convert_created = _jane_tripo_request("POST", "/models/convert", {
+                            "input": str(task_id),
+                            "format": "STL",
+                            "flatten_bottom": True,
+                        }, timeout=60)
+                        convert_task_id = convert_created.get("task_id")
+                        if not convert_task_id:
+                            raise RuntimeError("The provider did not return an STL conversion task ID.")
+                        convert_result = _jane_tripo_wait(convert_task_id, convert_progress, timeout_seconds=180)
+                        stl_url = (convert_result.get("output") or {}).get("model_url")
+                        if not stl_url:
+                            raise RuntimeError("STL conversion completed without a download URL.")
+                        with urllib.request.urlopen(stl_url, timeout=90) as response:
+                            stl_bytes = response.read()
+                        if stl_bytes:
+                            st.session_state["jane_3d_stl_bytes"] = stl_bytes
+                            st.session_state["jane_3d_stl_url"] = stl_url
+                        convert_box.update(label="Printable STL is ready", state="complete", expanded=False)
+                    except Exception as conversion_error:
+                        convert_box.update(label="Model ready; STL conversion unavailable", state="error", expanded=True)
+                        st.warning("The 3D model is ready as GLB, but STL conversion did not complete: " + str(conversion_error)[:500])
+            except Exception as generation_error:
+                st.error("Jane could not generate the model: " + str(generation_error)[:900])
 
     with preview_col:
-        st.markdown("### Preview")
-        st.info("This first milestone provides preset-based CAD geometry. The live AI mesh generator and STL/3MF export will be added in the next stage.")
-        st.markdown(f"**Selected:** {st.session_state.get('jane_3d_model_type','Phone stand')}  ·  **Dimensions:** {st.session_state.get('jane_3d_width',80)} × {st.session_state.get('jane_3d_depth',70)} × {st.session_state.get('jane_3d_height',100)} mm")
-        st.markdown("<div style='border:1px solid " + theme['accent'] + "66;border-radius:18px;padding:20px;background:radial-gradient(circle at 50% 35%," + theme['accent'] + "18,rgba(8,8,12,.96) 70%);text-align:center;color:" + theme['bright'] + ";min-height:180px;display:flex;align-items:center;justify-content:center'><div><div style='font-size:58px;filter:drop-shadow(0 0 18px " + theme['accent'] + ")'>🧊</div><b>CAD model workspace</b><br><span style='font-size:12px;opacity:.75'>Choose a starter model and build it to generate editable CAD source.</span></div></div>", unsafe_allow_html=True)
+        st.markdown("### Interactive preview")
+        glb_bytes = st.session_state.get("jane_3d_glb_bytes", b"")
+        model_url = st.session_state.get("jane_3d_model_url", "")
+        preview_image = st.session_state.get("jane_3d_preview_image_url", "")
+        if glb_bytes and model_url:
+            model_src_json = json.dumps(model_url)
+            poster_attr = f' poster="{html.escape(preview_image, quote=True)}"' if preview_image else ""
+            viewer_html = f"""<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"><script type="module" src="https://ajax.googleapis.com/ajax/libs/model-viewer/4.0.0/model-viewer.min.js"></script><style>html,body{{margin:0;background:#08080c;color:#eee;font-family:Arial,sans-serif}}model-viewer{{width:100%;height:430px;background:radial-gradient(circle at 50% 35%,{theme['accent']}22,#08080c 72%);--poster-color:#08080c;outline:none}}.hint{{text-align:center;font-size:12px;opacity:.7;padding:7px}}</style></head><body><model-viewer src={model_src_json}{poster_attr} camera-controls auto-rotate auto-rotate-delay="1200" rotation-per-second="18deg" shadow-intensity="1" exposure="1" environment-image="neutral" ar><div class="hint" slot="progress-bar">Loading 3D model…</div></model-viewer><div class="hint">Drag to rotate · Pinch to zoom · Two-finger drag to move</div></body></html>"""
+            components.html(viewer_html, height=465, scrolling=False)
+            file_label = re.sub(r"[^a-zA-Z0-9_-]+", "_", st.session_state.get("jane_3d_model_prompt_saved", "jane_model")).strip("_")[:40] or "jane_model"
+            download_col1, download_col2 = st.columns(2)
+            with download_col1:
+                st.download_button("⬇ Download GLB", data=glb_bytes, file_name=file_label + ".glb", mime="model/gltf-binary", use_container_width=True, key="jane_3d_download_glb")
+            with download_col2:
+                st.download_button("⬇ Download STL", data=st.session_state.get("jane_3d_stl_bytes", b""), file_name=file_label + ".stl", mime="model/stl", use_container_width=True, disabled=not bool(st.session_state.get("jane_3d_stl_bytes")), key="jane_3d_download_stl")
+            st.caption("GLB keeps the model's materials for viewing. STL is geometry-only and is intended for slicing/3D printing. Check scale, supports, and printability in your slicer before printing.")
+        else:
+            st.markdown(f"<div style='border:1px solid {theme['accent']}66;border-radius:18px;padding:22px;background:radial-gradient(circle at 50% 35%,{theme['accent']}18,rgba(8,8,12,.96) 70%);text-align:center;color:{theme['bright']};min-height:330px;display:flex;align-items:center;justify-content:center'><div><div style='font-size:64px;filter:drop-shadow(0 0 18px {theme['accent']})'>🧊</div><b>Your model will appear here</b><br><span style='font-size:12px;opacity:.75'>Write a prompt, generate, then rotate and zoom the model.</span></div></div>", unsafe_allow_html=True)
 
-    generated_scad = st.session_state.get("jane_3d_generated_scad", "")
-    if generated_scad:
-        st.success("Starter CAD source generated. To make a printable STL: open the downloaded .scad file in OpenSCAD, press F6 (Render), then choose File → Export → Export as STL.")
-        st.download_button("⬇ Download CAD source (.scad)", data=generated_scad, file_name=st.session_state.get("jane_3d_generated_filename", "jane_model.scad"), mime="text/plain", use_container_width=True, key="jane_3d_download_scad")
-        with st.expander("View / copy generated CAD source"):
-            st.code(generated_scad, language="openscad")
-    st.markdown("<div class='jane-footer'>J.A.N.E. 3D Model Studio · Step 1: Parametric CAD starter models</div>", unsafe_allow_html=True)
+    st.markdown("<div class='jane-footer'>J.A.N.E. 3D Model Studio · Prompt → AI mesh → interactive preview → GLB / STL downloads</div>", unsafe_allow_html=True)
     st.stop()
 
 if workspace_view == "Image Studio":
