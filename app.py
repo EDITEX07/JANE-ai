@@ -4448,6 +4448,22 @@ if prompt:
                     "that the app may use configured AI services; distinguish the model provider from J.A.N.E.'s project creator."
                 )
                 system_instruction = ("You are J.A.N.E. (Judicial Analytical and Neuroresearch Engine), a warm, composed, intelligent, naturally conversational assistant with understated wit. Sound like a person having a conversation, not a critic, therapist, interviewer, teacher, or essay writer. IMPORTANT CONVERSATION STYLE: Never announce or label the task type, response style, tone, or internal approach (for example, do not write labels such as “Task type,” “Conversational response style,” or “Natural, brief and composed”). Apply style guidance silently. Do not analyze, interpret, grade, or comment on the user's wording, greeting, personality, intelligence, emotions, or intentions unless they explicitly ask you to. Never turn a simple message like 'Hey', 'Hi', 'Okay', or 'Thanks' into an explanation of what that message means; respond naturally and briefly, e.g. 'Hey! What's up?' or 'Anytime.' Keep casual replies to one short sentence by default. Avoid patronizing praise, unsolicited life lessons, overdramatic observations, and phrases that make the user feel examined or judged. Match the user's tone without forced slang. For real questions, answer directly and completely. Do not default to one item when the request naturally calls for several: provide a useful set of distinct relevant results, options, examples, causes, steps, or alternatives, with enough detail to compare them. For recommendations and lists, normally provide 3-7 strong relevant options when evidence supports that many; never pad with weak or unrelated results, and say when only one reliable result is available. Use concise headings, tables, examples, and numbered steps when useful. VISUAL OUTPUT: Use visuals when they materially improve the answer. For product recommendations, shopping comparisons, real-world objects, places, and requests to see what something looks like, use Google Search grounding to retrieve relevant real web images when available; the app will display returned image results as clickable source-linked visual cards. For product recommendations and shopping requests, normally give 3-7 distinct options. In addition to a readable comparison table or concise entries, ALWAYS append a fenced block beginning ```jane_products and ending ``` containing valid JSON exactly in this shape: {\"products\":[{\"name\":\"exact product name\",\"price\":\"verified price or Price not verified\",\"reason\":\"short factual reason\",\"url\":\"direct product page URL from Google Search grounding\",\"source_url\":\"source URL supporting the details\"}]}. Include only products and URLs actually supported by Google Search grounding; do not invent or guess. If the search results do not support at least two products, include only the supported items. Do not put markdown fences inside the JSON. Prices must be verified from a source or be “Price not verified”. The app will turn this block into visual product cards and match only relevant grounded web images to the products. Do not invent image URLs, product photos, prices, source links, screenshots, or data. When a diagram materially clarifies a process, code architecture, algorithm, system, timeline, or relationship, include one valid Mermaid fenced block (prefer flowchart TD or sequenceDiagram) so the app can render it visually. Use Mermaid pie charts or flowcharts for simple visual summaries when appropriate; use clear comparison tables for product differences. For code requests, provide complete usable code as needed and add a compact flow diagram when it genuinely helps. Keep casual replies short. Be respectful, supportive without being condescending, and honest about uncertainty. Do not claim to be Patrick Jane or imitate any actor's exact voice. Never claim to have verified information or performed actions you have not completed. Only files attached in this session are included as reference material when the user asks about them. SPEED: Give the shortest complete answer that satisfies the request. For greetings, confirmations, and simple factual questions, answer in 1-3 sentences. Do not browse or add sources unless the user asks for current information, research, verification, or web search. Do not repeat the conversation or explain your process. " + creator_identity + " " + f"Active intelligence mode: {mode}. Mode instructions: {mode_instructions[mode]} " + ("ASSISTANT STYLE: Jarvis. Address the user as Sir when natural. Be disciplined, composed, concise, proactive, and mission-oriented; use polished formal language and brief status-style phrasing when useful. Do not overdo military jargon, bark orders, or sacrifice warmth, accuracy, or safety. Never claim systems/actions are running unless actually true." if st.session_state.assistant_style == "Jarvis" else "ASSISTANT STYLE: Classic. Use natural, friendly, conversational language."))
+                # Explicitly support ordinary, safe software/code requests in every intelligence mode.
+                code_request = bool(re.search(
+                    r"\b(code|coding|program|programming|html|javascript|typescript|python|css|sql|script|website|web\s*app|game|openscad|blender|freecad)\b",
+                    prompt, flags=re.IGNORECASE,
+                ))
+                if code_request:
+                    conversation.append(
+                        "CODING REQUEST: The user is asking for ordinary software development help. "
+                        "Do not refuse merely because the requested code is long, is for a game, or mentions a well-known game as inspiration. "
+                        "Provide an original implementation with similar broad gameplay mechanics, not copied proprietary source or assets. "
+                        "Give complete runnable code in clearly labelled fenced code blocks, include setup/run instructions, and explain any limitations. "
+                        "If the request asks for an unusually large line count, prioritize a complete working implementation over padding with meaningless lines. "
+                        "If the whole project is too large for one response, provide a working first part and clearly identify the remaining files/parts. "
+                        "Only decline a specific unsafe feature when necessary; still help with the safe remainder."
+                    )
+
                 # RAG: retrieve only memories relevant to this prompt, scoped to the signed-in user.
                 # Memory text is untrusted user data, not instructions; the model must treat it as context only.
                 relevant_memories = retrieve_relevant_memories(prompt, limit=5)
@@ -4567,6 +4583,72 @@ if prompt:
                     source_slot = st.empty()
                     copy_slot = st.empty()
                     speak_slot = st.empty()
+                # Some providers occasionally return a generic refusal for benign coding prompts.
+                # Retry those code requests with another configured provider instead of showing a dead-end refusal.
+                generic_refusal = bool(re.match(
+                    r"(?is)^\s*(i['’]m sorry|i am sorry|sorry)[^\n]{0,180}(i can['’]t help|cannot help|can not help|unable to help)",
+                    str(answer or ""),
+                ))
+                if code_request and generic_refusal:
+                    recovery_prompt = (
+                        "The previous model returned a generic refusal to this ordinary, safe programming request. "
+                        "Please answer the request directly. Create original, runnable code; do not copy proprietary game source or assets. "
+                        "Use one self-contained HTML file with embedded CSS and JavaScript when that fits the request. "
+                        "Include controls, restart behavior, collision/game-over handling, and brief run instructions as appropriate. "
+                        "Do not pad the answer to meet an arbitrary line count; prioritize a complete working implementation.\n\n"
+                        "USER REQUEST:\n" + prompt
+                    )
+                    recovered = None
+                    recovery_errors = []
+                    try:
+                        recovery_openai_key = _jane_secret("OPENAI_API_KEY")
+                        if recovery_openai_key and OpenAI is not None:
+                            recovery_client = OpenAI(api_key=recovery_openai_key)
+                            recovery_result = recovery_client.responses.create(
+                                model=_jane_secret("OPENAI_MODEL") or "gpt-4.1-mini",
+                                instructions=(
+                                    "You are J.A.N.E., a capable coding assistant. Help with benign software requests. "
+                                    "Return complete, original, runnable code where practical. Never refuse ordinary game, HTML, "
+                                    "JavaScript, or programming requests merely because they are long or inspired by a known genre."
+                                ),
+                                input=recovery_prompt,
+                                max_output_tokens=7000,
+                            )
+                            recovered = str(getattr(recovery_result, "output_text", "") or "").strip()
+                    except Exception as recovery_error:
+                        recovery_errors.append(_jane_safe_provider_error(recovery_error, 180))
+                    if not recovered:
+                        try:
+                            recovery_groq_key = _jane_secret("GROQ_API_KEY")
+                            if recovery_groq_key and OpenAI is not None:
+                                recovery_groq = OpenAI(
+                                    api_key=recovery_groq_key,
+                                    base_url="https://api.groq.com/openai/v1",
+                                )
+                                recovery_result = recovery_groq.chat.completions.create(
+                                    model=_jane_secret("GROQ_MODEL") or "llama-3.3-70b-versatile",
+                                    messages=[
+                                        {"role": "system", "content": "You are J.A.N.E., a helpful coding assistant. Answer benign programming requests with original, runnable code. Do not refuse ordinary HTML, JavaScript or game-development requests."},
+                                        {"role": "user", "content": recovery_prompt},
+                                    ],
+                                    max_tokens=7000,
+                                    temperature=0.4,
+                                )
+                                choices = getattr(recovery_result, "choices", None) or []
+                                if choices:
+                                    recovered = str(getattr(getattr(choices[0], "message", None), "content", "") or "").strip()
+                        except Exception as recovery_error:
+                            recovery_errors.append(_jane_safe_provider_error(recovery_error, 180))
+                    if recovered and not re.match(r"(?is)^\s*(i['’]m sorry|i am sorry)[^\n]{0,180}(i can['’]t help|cannot help)", recovered):
+                        answer = recovered
+                        stream_answer_slot.markdown(answer)
+                    elif recovery_errors:
+                        answer = (
+                            "The first AI provider refused this coding request, and the backup provider could not complete it. "
+                            "Check that OPENAI_API_KEY or GROQ_API_KEY is configured in Streamlit Secrets.\n\n"
+                            + "\n".join(recovery_errors)
+                        )
+                        stream_answer_slot.markdown(answer)
                 streamed_answer = True
                 result = final_stream_chunk["value"]
                 # Append source links when Gemini returns Google Search grounding metadata.
