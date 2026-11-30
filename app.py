@@ -3662,7 +3662,7 @@ if workspace_view == "3D Model Studio":
     st.markdown("## 🧊 3D Model Studio")
     st.caption("Describe the model you want. Jane generates a real 3D mesh, shows an interactive preview, and prepares files to download.")
 
-    tripo_key = _jane_secret("TRIPO_API_KEY")
+    tripo_key = str(_jane_secret("TRIPO_API_KEY") or "").strip()
     prompt_col, preview_col = st.columns([0.9, 1.1], gap="large")
     with prompt_col:
         st.markdown("### Describe your model")
@@ -3684,7 +3684,7 @@ if workspace_view == "3D Model Studio":
                 st.caption("Tripo generation uses its own account credits/plan. Check the provider's current pricing before generating models.")
 
     def _jane_tripo_request(method, endpoint, payload=None, timeout=45):
-        api_url = "https://openapi.tripo3d.com/v3" + endpoint
+        api_url = "https://openapi.tripo3d.ai/v3" + endpoint
         body = json.dumps(payload).encode("utf-8") if payload is not None else None
         req = urllib.request.Request(api_url, data=body, method=method, headers={
             "Authorization": "Bearer " + tripo_key,
@@ -3701,7 +3701,7 @@ if workspace_view == "3D Model Studio":
                 detail = exc.read().decode("utf-8", "replace")[:900]
             except Exception:
                 pass
-            raise RuntimeError(f"3D provider returned HTTP {exc.code}. {detail}") from exc
+            raise RuntimeError(f"Tripo API ({urllib.parse.urlparse(api_url).netloc}) returned HTTP {exc.code}. {detail}") from exc
         except urllib.error.URLError as exc:
             raise RuntimeError("Could not connect to the 3D generation service. Check the app's internet connection and try again.") from exc
         if isinstance(data, dict) and data.get("code", 0) not in (0, None):
