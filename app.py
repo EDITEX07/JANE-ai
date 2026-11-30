@@ -4469,9 +4469,28 @@ if prompt:
                     )
                 # The user controls whether Google Search grounding is available.
                 # When enabled, Gemini decides when live research is useful.
+                # Detect code-generation requests and explicitly raise the model output
+                # budget. The previous default/low output budget caused long programs to
+                # stop after roughly 100 lines. API/model limits still apply, so the
+                # instruction below asks the model to continue in numbered parts when needed.
+                code_generation_request = bool(re.search(
+                    r"\b(code|coding|program|programming|source\s*code|html|javascript|typescript|python|css|sql|script|website|web\s*app|game|openscad|blender|freecad|java|c\+\+|rust)\b",
+                    prompt, flags=re.IGNORECASE,
+                ))
+                if code_generation_request:
+                    conversation.append(
+                        "LONG-CODE OUTPUT REQUIREMENT: Do not impose an arbitrary line, file-size, or 100-line limit. "
+                        "Provide the complete requested implementation, including all required functions, classes, handlers, "
+                        "styles, and setup code. Do not replace sections with ellipses, comments such as 'rest of code here', "
+                        "or summaries. If the complete answer cannot fit in one model response, stop at a clean boundary, "
+                        "label it PART 1 of N (or PART 1, continuation required), state the exact next section, and continue "
+                        "when asked 'continue' without repeating earlier code. Prefer complete runnable files over arbitrary line counts."
+                    )
+                generation_config = {"max_output_tokens": 32768} if code_generation_request else {}
                 if internet_search_enabled:
                     request_config = types.GenerateContentConfig(
                         tools=[types.Tool(google_search=types.GoogleSearch())],
+                        **generation_config,
                     )
                 else:
                     conversation.append(
@@ -4479,7 +4498,7 @@ if prompt:
                         "Do not claim to have searched the web, do not invent current prices or URLs, "
                         "and do not output jane_products JSON cards. Answer from available knowledge and context only."
                     )
-                    request_config = types.GenerateContentConfig()
+                    request_config = types.GenerateContentConfig(**generation_config)
                 stream_chunks = []
                 final_stream_chunk = {"value": None}
 
@@ -4671,7 +4690,7 @@ if prompt:
                             model=st.secrets.get("OPENAI_MODEL", "gpt-4.1-mini"),
                             instructions=system_instruction,
                             input=history,
-                            max_output_tokens=700,
+                            max_output_tokens=16000 if code_generation_request else 4096,
                             stream=True,
                         )
 
@@ -4725,7 +4744,7 @@ if prompt:
                         groq_stream = groq_client.chat.completions.create(
                             model=_jane_secret("GROQ_MODEL") or "llama-3.3-70b-versatile",
                             messages=groq_messages,
-                            max_tokens=700,
+                            max_tokens=16000 if code_generation_request else 4096,
                             temperature=0.7,
                             stream=True,
                         )
