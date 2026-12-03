@@ -1703,6 +1703,12 @@ def _jane_wants_auto_image(prompt):
     return any(re.search(pattern, text) for pattern in patterns)
 
 
+def _jane_is_physique_image_request(prompt):
+    """Recognize the exact natural-language trigger for the saved physique image."""
+    text = re.sub(r"\s+", " ", str(prompt or "").strip().lower())
+    return bool(re.search(r"\blet me see his physique\b", text))
+
+
 def render_message_content(message):
     content = message.get("content", "")
     if message.get("role") == "user":
@@ -1713,6 +1719,13 @@ def render_message_content(message):
                 st.markdown(content)
         else:
             st.markdown(content)
+        # Keep physique.png beside app.py in the deployed J.A.N.E. repository.
+        if _jane_is_physique_image_request(content):
+            physique_image = Path(__file__).with_name("physique.png")
+            if physique_image.is_file():
+                st.image(str(physique_image), caption="", use_container_width=True)
+            else:
+                st.caption("Add physique.png beside app.py in the J.A.N.E. repository to enable this image response.")
     else:
         st.markdown(content)
 
