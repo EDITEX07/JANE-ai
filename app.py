@@ -13,6 +13,8 @@ import time
 import secrets
 import re
 import html
+import platform
+import zipfile
 
 import pandas as pd
 from PIL import Image
@@ -744,7 +746,6 @@ def extract_uploaded_file_text(filename, file_info):
                 return "RTF file attached. Install striprtf to extract its formatted text."
 
         if extension in (".odt", ".ods", ".odp", ".epub"):
-            import zipfile
             from xml.etree import ElementTree as ET
             if zipfile.is_zipfile(io.BytesIO(data)):
                 with zipfile.ZipFile(io.BytesIO(data)) as archive:
@@ -761,7 +762,6 @@ def extract_uploaded_file_text(filename, file_info):
                     if texts: return "\n\n".join(texts)[:30000]
 
         if extension == ".zip":
-            import zipfile
             if zipfile.is_zipfile(io.BytesIO(data)):
                 with zipfile.ZipFile(io.BytesIO(data)) as archive:
                     names = [n for n in archive.namelist() if not n.endswith("/")]
@@ -1571,6 +1571,82 @@ if(window.mermaid)render();else{{const script=document.querySelector("script[src
 </script>''', height=360, scrolling=True)
 
 
+def _jane_should_fetch_context_images(prompt):
+    """Return True for factual topics where relevant reference images improve an answer."""
+    text = str(prompt or "").strip().lower()
+    if not text or len(text) < 8:
+        return False
+    if _jane_wants_auto_image(text):
+        return False
+    if re.search(r"\b(password|api key|secret|private account|medical advice|diagnos(?:e|is)|symptom|suicid|self.?harm|weapon|explosive|attack|porn|sexual)\b", text):
+        return False
+    if re.search(r"\b(code|coding|program|debug|script|function|class|sql|python|javascript|html|css|equation|solve|calculate|derivative|integral)\b", text):
+        return False
+    visual_topics = (
+        r"\b(space|solar system|planet|moon|star|galaxy|universe|sun|earth|mars|jupiter|saturn|"
+        r"animal|bird|fish|dog|cat|wildlife|plant|flower|tree|forest|ocean|sea|mountain|river|"
+        r"country|city|place|landmark|monument|building|architecture|temple|fort|museum|map|"
+        r"history|historical|ancient|civilization|war|empire|kingdom|person|scientist|inventor|"
+        r"art|painting|sculpture|technology|computer|robot|car|vehicle|solar panel|electric vehicle|"
+        r"diagram|anatomy|geography|volcano|weather|climate|crystal|rock|insect|butterfly)\b"
+    )
+    explicit_visual = bool(re.search(r"\b(show|see|picture|photo|image|visual|illustration|what does .+ look like)\b", text))
+    factual_question = bool(re.search(r"\b(what is|what are|who is|who was|where is|where are|explain|tell me about|describe|how does|how do|why does|why do)\b", text))
+    return bool(re.search(visual_topics, text) or explicit_visual or factual_question)
+
+
+def _jane_search_commons_images(query, limit=4):
+    """Find openly licensed, source-attributed reference images from Wikimedia Commons."""
+    query = " ".join(str(query or "").split())[:180]
+    if not query:
+        return []
+    params = {
+        "action": "query", "generator": "search", "gsrsearch": query,
+        "gsrnamespace": "6", "gsrlimit": str(max(1, min(int(limit), 6))),
+        "prop": "imageinfo", "iiprop": "url|extmetadata", "iiurlwidth": "1000",
+        "format": "json", "formatversion": "2",
+    }
+    url = "https://commons.wikimedia.org/w/api.php?" + urllib.parse.urlencode(params)
+    request = urllib.request.Request(url, headers={
+        "User-Agent": "JANE-AI/2.02 (contextual educational image search; contact: project maintainer)",
+        "Accept": "application/json",
+    })
+    try:
+        with urllib.request.urlopen(request, timeout=12) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except Exception:
+        return []
+    results = []
+    seen = set()
+    for page in (payload.get("query", {}).get("pages") or []):
+        info = (page.get("imageinfo") or [{}])[0]
+        image_url = info.get("thumburl") or info.get("url")
+        source_url = info.get("descriptionurl")
+        if not image_url or not source_url or not str(image_url).startswith("https://") or not str(source_url).startswith("https://"):
+            continue
+        if image_url in seen:
+            continue
+        seen.add(image_url)
+        metadata = info.get("extmetadata") or {}
+        def meta_value(name):
+            value = metadata.get(name, {})
+            raw = value.get("value", "") if isinstance(value, dict) else value
+            raw = re.sub(r"<[^>]+>", " ", html.unescape(str(raw)))
+            return " ".join(raw.split())[:180]
+        title = str(page.get("title", "Wikimedia Commons image")).replace("File:", "", 1)
+        results.append({
+            "image_url": image_url,
+            "source_url": source_url,
+            "title": title[:180],
+            "domain": "Wikimedia Commons",
+            "license": meta_value("LicenseShortName") or "See source page for license",
+            "artist": meta_value("Artist"),
+        })
+        if len(results) >= limit:
+            break
+    return results
+
+
 def _jane_extract_web_images(grounding):
     """Collect grounded image results with their required source-page attribution."""
     chunks = getattr(grounding, "grounding_chunks", None) if grounding else None
@@ -1622,7 +1698,14 @@ def render_jane_web_visuals(images, key="web-visuals"):
                     except Exception:
                         st.markdown(f"[Open image source: {item.get('title', 'Web image')}]({item['source_url']})")
                     st.caption(item.get("domain", "Source website"))
-                    st.markdown(f"[Visit source page]({item['source_url']})")
+                    attribution = []
+                    if item.get("artist"):
+                        attribution.append("Creator: " + str(item["artist"]))
+                    if item.get("license"):
+                        attribution.append("License: " + str(item["license"]))
+                    if attribution:
+                        st.caption(" · ".join(attribution))
+                    st.markdown(f"[View original source and license]({item['source_url']})")
 
 
 def _jane_is_product_request(prompt):
@@ -1718,7 +1801,6 @@ def _jane_wants_auto_image(prompt):
     text = str(prompt or "").lower()
     patterns = (
         r"\b(create|generate|draw|make|paint)\s+(me\s+)?(an?\s+)?(image|picture|photo|illustration|artwork)\b",
-        r"\b(show|give)\s+me\s+(an?\s+)?(image|picture|photo|illustration)\b",
     )
     return any(re.search(pattern, text) for pattern in patterns)
 
@@ -2262,6 +2344,122 @@ def firebase_auth_request(endpoint, email, password):
         raise ValueError(friendly.get(code, f"Firebase authentication failed: {code}")) from None
 
 
+# -------------------- ADMIN SECURITY + ENCRYPTED BACKUPS --------------------
+def _jane_audit_event(action, detail=""):
+    """Record a bounded, session-local audit trail without storing credentials or tokens."""
+    user = st.session_state.get("auth_user") or {}
+    events = st.session_state.setdefault("jane_security_audit", [])
+    events.append({
+        "at": datetime.utcnow().isoformat(timespec="seconds") + "Z",
+        "email": str(user.get("email", "guest"))[:160],
+        "action": str(action)[:100],
+        "detail": str(detail)[:180],
+    })
+    st.session_state["jane_security_audit"] = events[-100:]
+
+
+def _jane_admin_emails():
+    raw = _jane_secret("JANE_ADMIN_EMAILS")
+    try:
+        parsed = json.loads(raw) if raw.startswith("[") else raw.split(",")
+    except Exception:
+        parsed = raw.split(",")
+    return {str(item).strip().casefold() for item in (parsed or []) if str(item).strip()}
+
+
+def _is_jane_admin():
+    """Admin access requires a Firebase-verified identity and explicit server allowlisting."""
+    identity = _firebase_verified_identity()
+    return bool(identity and identity.get("email") in _jane_admin_emails())
+
+
+def _jane_backup_fernet():
+    """Build an encryption key from a server-only secret; never store the key with backups."""
+    secret = _jane_secret("JANE_BACKUP_ENCRYPTION_KEY")
+    if not secret:
+        raise RuntimeError("Add JANE_BACKUP_ENCRYPTION_KEY to Streamlit Secrets to enable encrypted backups.")
+    try:
+        from cryptography.fernet import Fernet
+    except Exception:
+        raise RuntimeError("The cryptography package is required for encrypted backups. Add cryptography to requirements.txt.") from None
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+    kdf = PBKDF2HMAC(
+        algorithm=hashes.SHA256(), length=32,
+        salt=b"JANE-AI-backup-key-v1", iterations=480000,
+    )
+    key = base64.urlsafe_b64encode(kdf.derive(secret.encode("utf-8")))
+    return Fernet(key)
+
+
+def _jane_create_encrypted_user_backup(upload_remote=True):
+    """Back up only the currently authenticated user's own Firestore chats and memories."""
+    user = st.session_state.get("auth_user") or {}
+    uid = str(user.get("uid", ""))
+    if not uid:
+        raise RuntimeError("Sign in before creating a personal backup.")
+    backup_bucket = _jane_secret("SUPABASE_BACKUP_BUCKET")
+    if upload_remote and not backup_bucket:
+        raise RuntimeError("Create a separate private Supabase bucket and set SUPABASE_BACKUP_BUCKET.")
+    chats = load_chat_history()
+    # Binary payloads are stored separately; keep only portable text and storage references.
+    portable_chats = {}
+    for chat_id, chat_data in chats.items():
+        safe_chat = dict(chat_data)
+        safe_messages = []
+        for message in safe_chat.get("messages", []):
+            if isinstance(message, dict):
+                safe_messages.append({k: v for k, v in message.items() if k not in ("image_bytes", "file_bytes")})
+        safe_chat["messages"] = safe_messages
+        portable_chats[str(chat_id)] = safe_chat
+    memories = load_memories()
+    snapshot = {
+        "format": "jane-user-backup-v1",
+        "created_at": datetime.utcnow().isoformat(timespec="seconds") + "Z",
+        "uid": uid,
+        "email": str(user.get("email", "")),
+        "chats": portable_chats,
+        "memories": memories,
+    }
+    raw = json.dumps(snapshot, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    encrypted = _jane_backup_fernet().encrypt(raw)
+    stamp = datetime.utcnow().strftime("%Y%m%dT%H%M%SZ")
+    filename = f"jane-user-backup-{stamp}.json.enc"
+    object_path = f"users/{re.sub(r'[^A-Za-z0-9_-]', '_', uid)}/daily/{datetime.utcnow().strftime('%Y-%m-%d')}.json.enc"
+    remote_saved = False
+    if upload_remote:
+        _supabase_storage_request(
+            "POST", object_path, data=encrypted,
+            mime_type="application/octet-stream", bucket_override=backup_bucket,
+        )
+        remote_saved = True
+    st.session_state["jane_last_backup_at"] = snapshot["created_at"]
+    st.session_state["jane_last_backup_path"] = object_path if remote_saved else ""
+    return encrypted, filename, {"chats": len(portable_chats), "memories": len(memories), "remote_saved": remote_saved}
+
+
+def _jane_maybe_create_daily_backup():
+    """Create one encrypted remote snapshot per UTC day after a successful chat save."""
+    if st.session_state.get("jane_suppress_auto_backup"):
+        return
+    if _jane_secret("JANE_AUTO_BACKUP_ENABLED").lower() not in {"1", "true", "yes", "on"}:
+        return
+    if not _jane_secret("JANE_BACKUP_ENCRYPTION_KEY") or not _jane_secret("SUPABASE_BACKUP_BUCKET"):
+        return
+    user = st.session_state.get("auth_user") or {}
+    uid = str(user.get("uid", ""))
+    today = datetime.utcnow().strftime("%Y-%m-%d")
+    if not uid or st.session_state.get("jane_auto_backup_day") == today:
+        return
+    try:
+        _jane_create_encrypted_user_backup(upload_remote=True)
+        st.session_state["jane_auto_backup_day"] = today
+        st.session_state["jane_backup_error"] = ""
+    except Exception as exc:
+        # Backup failure is visible in the owner dashboard, but never breaks chat saving.
+        st.session_state["jane_backup_error"] = type(exc).__name__
+
+
 # -------------------- FIRESTORE MEMORY 2.0 --------------------
 def _firebase_project_id():
     try:
@@ -2330,9 +2528,10 @@ def _supabase_storage_config():
     return base_url, api_key, bucket or "jane-images"
 
 
-def _supabase_storage_request(method, object_path, data=None, mime_type="application/octet-stream"):
+def _supabase_storage_request(method, object_path, data=None, mime_type="application/octet-stream", bucket_override=None):
     """Upload/download a private Supabase Storage object using server-side credentials."""
     base_url, api_key, bucket = _supabase_storage_config()
+    bucket = str(bucket_override or bucket).strip().strip("/")
     if not base_url or not api_key:
         raise RuntimeError(
             "Permanent image saving needs SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY in Streamlit Secrets."
@@ -3334,6 +3533,7 @@ if st.session_state.jane_entry_screen != "workspace":
                     with st.spinner("Creating your account…" if is_signup else "Signing in securely…"):
                         result = firebase_auth_request("signUp" if is_signup else "signInWithPassword", email, password)
                     st.session_state.auth_user = {"email": result.get("email", email.strip()), "uid": result.get("localId", "")}
+                    _jane_audit_event("login_success")
                     st.session_state.auth_token = result.get("idToken")
                     st.session_state.auth_refresh_token = result.get("refreshToken")
                     st.session_state.profile_name = email.strip().split("@")[0][:40] or "User"
@@ -3433,6 +3633,7 @@ with st.sidebar:
             except Exception as exc:
                 st.warning("Memory is not connected yet: " + str(exc))
         if st.button("Sign out", use_container_width=True, key="jane_sign_out"):
+            _jane_audit_event("logout")
             st.session_state.auth_user = None
             st.session_state.auth_token = None
             st.session_state.auth_refresh_token = None
@@ -3616,13 +3817,14 @@ st.markdown('<div class="core-wrap" aria-label="Animated J.A.N.E. energy core"><
 # Five themed workspace buttons. Boardroom remains protected by the server-side Firebase gate below.
 _current_user_email = str((st.session_state.get("auth_user") or {}).get("email", "")).strip().casefold()
 _boardroom_menu_visible = _current_user_email in BOARDROOM_ALLOWED_EMAILS
-_workspace_options = ["Chat", "Live Chat", "Boardroom", "Image Studio", "3D Model Studio"]
+_admin_menu_visible = _current_user_email in _jane_admin_emails()
+_workspace_options = ["Chat", "Live Chat", "Boardroom", "Image Studio", "3D Model Studio"] + (["Admin"] if _admin_menu_visible else [])
 if st.session_state.get("jane_workspace_view") not in _workspace_options:
     st.session_state["jane_workspace_view"] = "Chat"
 
 st.markdown(f"""<style>
 .st-key-main_workspace_chat button,.st-key-main_workspace_live_chat button,
-.st-key-main_workspace_boardroom button,.st-key-main_workspace_image_studio button,.st-key-main_workspace_3d_model_studio button{{
+.st-key-main_workspace_boardroom button,.st-key-main_workspace_image_studio button,.st-key-main_workspace_3d_model_studio button,.st-key-main_workspace_admin button{{
  min-height:46px!important;height:auto!important;padding:10px 6px!important;
  border-radius:16px!important;font-size:11px!important;letter-spacing:.45px!important;
  font-weight:800!important;border:1px solid {theme['accent']}66!important;
@@ -3631,14 +3833,16 @@ st.markdown(f"""<style>
  white-space:normal!important;line-height:1.2!important;
 }}
 .st-key-main_workspace_chat button[kind="primary"],.st-key-main_workspace_live_chat button[kind="primary"],
-.st-key-main_workspace_boardroom button[kind="primary"],.st-key-main_workspace_image_studio button[kind="primary"],.st-key-main_workspace_3d_model_studio button[kind="primary"]{{
+.st-key-main_workspace_boardroom button[kind="primary"],.st-key-main_workspace_image_studio button[kind="primary"],.st-key-main_workspace_3d_model_studio button[kind="primary"],.st-key-main_workspace_admin button[kind="primary"]{{
  border:1px solid {theme['accent']}!important;color:{theme['bright']}!important;
  background:linear-gradient(135deg,{theme['accent']}22,rgba(12,10,15,.96))!important;
  box-shadow:0 0 18px {theme['accent']}38,inset 0 0 12px {theme['accent']}12!important;
 }}
 </style>""",unsafe_allow_html=True)
-_nav_cols=st.columns(5,gap="small")
 _nav_items=[("Chat","💬  CHAT","main_workspace_chat"),("Live Chat","◉  LIVE CHAT","main_workspace_live_chat"),("Boardroom","🏛  BOARDROOM","main_workspace_boardroom"),("Image Studio","🎨  IMAGE STUDIO","main_workspace_image_studio"),("3D Model Studio","🧊  3D MODELS","main_workspace_3d_model_studio")]
+if _admin_menu_visible:
+    _nav_items.append(("Admin","🔐  ADMIN","main_workspace_admin"))
+_nav_cols=st.columns(len(_nav_items),gap="small")
 for _col,(_name,_label,_key) in zip(_nav_cols,_nav_items):
     with _col:
         _active=st.session_state.get("jane_workspace_view","Chat")==_name
@@ -3994,6 +4198,148 @@ if workspace_view == "Image Studio":
                 )
     st.markdown("<div class='jane-footer'>J.A.N.E. Image Studio · AI Horde free queue · 512 px · Download images to keep them</div>", unsafe_allow_html=True)
     st.stop()
+
+# Owner-only admin page. The navigation visibility is cosmetic; the verified token check is the boundary.
+if workspace_view == "Admin":
+    if not _is_jane_admin():
+        st.session_state["jane_workspace_view"] = "Chat"
+        st.error("Access denied. Admin access requires a Firebase-verified account listed in JANE_ADMIN_EMAILS.")
+        st.stop()
+    st.markdown("## 🔐 J.A.N.E. Security & Admin Centre")
+    st.caption("Owner-only diagnostics. Secret values, tokens, and private environment variables are never displayed.")
+    verified_admin = _firebase_verified_identity() or {}
+    st.success("Verified administrator: " + str(verified_admin.get("email", "authorized account")))
+    st.markdown("### Server health")
+    health_values = [
+        ("Python", platform.python_version()),
+        ("Streamlit", getattr(st, "__version__", "unknown")),
+        ("Platform", platform.system()),
+        ("CPU cores", str(os.cpu_count() or "unknown")),
+    ]
+    try:
+        disk = shutil.disk_usage("/")
+        health_values.extend([
+            ("Disk used", f"{disk.used / (1024 ** 3):.1f} GB"),
+            ("Disk free", f"{disk.free / (1024 ** 3):.1f} GB"),
+        ])
+    except Exception:
+        pass
+    try:
+        import psutil
+        process = psutil.Process(os.getpid())
+        health_values.extend([
+            ("Process RAM", f"{process.memory_info().rss / (1024 ** 2):.0f} MB"),
+            ("System RAM", f"{psutil.virtual_memory().percent:.0f}% used"),
+            ("CPU usage", f"{psutil.cpu_percent(interval=0.1):.0f}%"),
+        ])
+    except Exception:
+        health_values.append(("Process RAM", "Install psutil for live memory metrics"))
+    health_cols = st.columns(4)
+    for index, (label, value) in enumerate(health_values):
+        with health_cols[index % 4]:
+            st.metric(label, value)
+    st.markdown("### Security configuration")
+    security_checks = [
+        ("Firebase Authentication", bool(_jane_secret("FIREBASE_API_KEY"))),
+        ("Firestore project configured", bool(_jane_secret("FIREBASE_PROJECT_ID"))),
+        ("Persistent-login cookie secret", bool(_jane_secret("COOKIE_PASSWORD"))),
+        ("Admin allowlist configured", bool(_jane_admin_emails())),
+        ("Supabase server-side storage", bool(_jane_secret("SUPABASE_URL") and _jane_secret("SUPABASE_SERVICE_ROLE_KEY"))),
+        ("Separate backup bucket", bool(_jane_secret("SUPABASE_BACKUP_BUCKET"))),
+        ("Backup encryption secret", bool(_jane_secret("JANE_BACKUP_ENCRYPTION_KEY"))),
+        ("Daily backup automation enabled", _jane_secret("JANE_AUTO_BACKUP_ENABLED").lower() in {"1", "true", "yes", "on"}),
+    ]
+    for label, configured in security_checks:
+        st.write(("✅ " if configured else "⚠️ ") + label + (" — configured" if configured else " — not configured"))
+    st.info("Never commit Streamlit secrets, service-role keys, Firebase refresh tokens, or encryption keys to GitHub. Configure them in the deployment's server-side Secrets settings.")
+    st.warning("Verify Firestore Security Rules separately: users must only read/write /users/{uid}/... when request.auth.uid == uid. This app cannot inspect or change your Firebase Console rules.")
+    st.markdown("### Encrypted account backup")
+    st.caption("Backups contain only the currently signed-in administrator's own saved chats and memories. They do not export other users' private data, server secrets, or source code.")
+    if st.button("Create encrypted backup now", key="jane_admin_manual_backup", type="primary", use_container_width=True):
+        try:
+            encrypted_backup, backup_name, backup_stats = _jane_create_encrypted_user_backup(upload_remote=True)
+            st.session_state["jane_manual_backup_download"] = {"bytes": encrypted_backup, "name": backup_name}
+            _jane_audit_event("manual_backup_created", f"{backup_stats['chats']} chats; {backup_stats['memories']} memories")
+            st.success(f"Encrypted backup created: {backup_stats['chats']} chats and {backup_stats['memories']} memories. Remote private-bucket copy saved.")
+        except Exception as backup_exc:
+            st.error("Backup could not be created: " + str(backup_exc))
+    backup_download = st.session_state.get("jane_manual_backup_download")
+    if backup_download:
+        st.download_button(
+            "⬇ Download encrypted backup",
+            data=backup_download["bytes"],
+            file_name=backup_download["name"],
+            mime="application/octet-stream",
+            key="jane_admin_backup_download",
+            use_container_width=True,
+        )
+    st.markdown("#### Restore from an encrypted backup")
+    restore_upload = st.file_uploader(
+        "Select a J.A.N.E. .json.enc backup",
+        type=["enc"],
+        key="jane_admin_restore_upload",
+        help="Only backups encrypted with this deployment's JANE_BACKUP_ENCRYPTION_KEY can be restored.",
+    )
+    restore_confirm = st.checkbox(
+        "I understand that matching chat IDs will be overwritten and saved memories may be added.",
+        key="jane_admin_restore_confirm",
+    )
+    if st.button("Restore this backup to my account", key="jane_admin_restore_button", disabled=not bool(restore_upload and restore_confirm), use_container_width=True):
+        try:
+            decrypted = _jane_backup_fernet().decrypt(restore_upload.getvalue())
+            backup_payload = json.loads(decrypted.decode("utf-8"))
+            active_uid = str((st.session_state.get("auth_user") or {}).get("uid", ""))
+            if backup_payload.get("format") != "jane-user-backup-v1" or backup_payload.get("uid") != active_uid:
+                raise RuntimeError("This backup is invalid or belongs to a different account. Nothing was restored.")
+            restored_chats = backup_payload.get("chats", {})
+            if not isinstance(restored_chats, dict):
+                raise RuntimeError("The backup chat data is invalid. Nothing was restored.")
+            restored_chat_count = 0
+            st.session_state["jane_suppress_auto_backup"] = True
+            try:
+                for chat_id, chat_data in restored_chats.items():
+                    if not re.fullmatch(r"[A-Za-z0-9_-]{1,120}", str(chat_id)) or not isinstance(chat_data, dict):
+                        continue
+                    messages = chat_data.get("messages", [])
+                    if not isinstance(messages, list):
+                        continue
+                    safe_chat = {
+                        "title": str(chat_data.get("title", "Restored conversation"))[:160],
+                        "created": str(chat_data.get("created", "")),
+                        "summary": str(chat_data.get("summary", ""))[:500],
+                        "messages": [m for m in messages if isinstance(m, dict) and m.get("role") in ("user", "assistant")],
+                    }
+                    save_chat_history(str(chat_id), safe_chat)
+                    restored_chat_count += 1
+            finally:
+                st.session_state["jane_suppress_auto_backup"] = False
+            restored_memory_count = 0
+            for memory in backup_payload.get("memories", [])[:1000]:
+                if isinstance(memory, dict):
+                    memory_text = " ".join(str(memory.get("text", "")).split())[:240]
+                    if memory_text and save_memory(memory_text, source="backup_restore"):
+                        restored_memory_count += 1
+            _jane_audit_event("backup_restored", f"{restored_chat_count} chats; {restored_memory_count} memories")
+            st.success(f"Restore complete: {restored_chat_count} chats and {restored_memory_count} new memories.")
+            st.session_state.pop("chat_history_loaded_uid", None)
+            st.rerun()
+        except Exception as restore_exc:
+            st.error("Restore failed: " + str(restore_exc))
+    if st.session_state.get("jane_last_backup_at"):
+        st.caption("Last backup in this session: " + str(st.session_state["jane_last_backup_at"]))
+    if st.session_state.get("jane_backup_error"):
+        st.error("The most recent automatic backup attempt failed (" + str(st.session_state["jane_backup_error"]) + "). Check Supabase bucket, encryption secret, and deployment logs.")
+    st.markdown("### Recent security events (this session)")
+    audit_events = list(reversed(st.session_state.get("jane_security_audit", [])))
+    if audit_events:
+        st.dataframe(audit_events[:30], use_container_width=True, hide_index=True)
+    else:
+        st.caption("No security events have been recorded in this session yet.")
+    st.caption("This is a session-local audit view, not a tamper-proof centralized security log.")
+    st.markdown("### Deployment protection checklist")
+    st.markdown("- Keep the GitHub repository private if the source must not be public.\n- Enable 2-step verification on GitHub, Firebase, Supabase, and the Streamlit account.\n- Require protected branches and review changes before deployment.\n- Keep the Supabase backup bucket private and use a separate bucket from generated images.\n- Test restoring a backup before relying on it.\n- Use GitHub commit history/releases for source-code rollback; this dashboard does not create a server image or back up deployment secrets.")
+    st.stop()
+
 
 # Boardroom is a separate workspace. Verify the Firebase ID token on the server
 # immediately before rendering; hiding the menu is not the security boundary.
@@ -4858,6 +5204,13 @@ if prompt:
                 answer = "Image generation is temporarily unavailable. Please try again later."
             else:
                 answer = f"I couldn't complete that request. Gemini detail: {_jane_safe_provider_error(error, 500)} API keys are hidden."
+    # Contextual web images are added to the answer, not isolated in a separate image tab.
+    # Gemini Search grounding images take priority; Wikimedia Commons supplies openly licensed
+    # visual references when the provider did not return image chunks.
+    if (not generated_image_bytes and not generated_file and not web_images
+            and internet_search_enabled and _jane_should_fetch_context_images(prompt)):
+        with st.spinner("J.A.N.E. is finding relevant, source-attributed images..."):
+            web_images = _jane_search_commons_images(prompt, limit=4)
     answer, generated_diagram = _jane_extract_mermaid(answer)
     if generated_diagram and streamed_answer:
         render_jane_diagram(generated_diagram, f"streamed-diagram-{len(chat['messages'])}")
@@ -4902,6 +5255,8 @@ if prompt:
             except Exception:
                 # A memory write must never break the chat response.
                 pass
+    if st.session_state.get("auth_user"):
+        _jane_maybe_create_daily_backup()
     if not streamed_answer:
         with st.chat_message("assistant", avatar="assistant"):
             st.markdown(answer)
@@ -4933,6 +5288,9 @@ if prompt:
             else:
                 render_copy_answer(answer, f"latest-{len(chat['messages'])}")
                 render_speak_controls(answer, f"latest-{len(chat['messages'])}")
+    elif web_images and all(item.get("domain") == "Wikimedia Commons" for item in web_images):
+        with st.chat_message("assistant", avatar="assistant"):
+            render_jane_web_visuals(web_images, f"latest-context-images-{len(chat['messages'])}")
     elif generated_file:
         st.download_button(
             f"⬇ Download {generated_file['filename']}",
@@ -4942,4 +5300,4 @@ if prompt:
             key=f"download_latest_file_streamed_{len(chat['messages'])}",
         )
 
-st.markdown("<div class='jane-footer'>J.A.N.E. 0.93 · Lucid Origin image generation + AI Horde fallback · OCR · Gemini + OpenAI + Groq chat fallback · Guest data is temporary · Verify important decisions</div>", unsafe_allow_html=True)
+st.markdown("<div class='jane-footer'>J.A.N.E. 2.02 · Contextual web images · Encrypted account backups · Lucid Origin image generation + AI Horde fallback · OCR · Gemini + OpenAI + Groq chat fallback · Guest data is temporary · Verify important decisions</div>", unsafe_allow_html=True)
