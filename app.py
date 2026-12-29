@@ -2927,6 +2927,10 @@ def jane_generate_file(prompt, target_ext, recent_messages=None, attached_contex
     instruction = (
         f"You are J.A.N.E., generating a downloadable .{ext} file inside the conversation. "
         "Use relevant conversation history and attached reference files when the user refers to earlier messages. "
+        "IMPORTANT COMPLETENESS RULE: Follow every requested quantity exactly. If the user asks for 7 ideas, "
+        "7 examples, multiple records, several scenes, or any other explicit count, include that exact number "
+        "in the generated file; never silently return only one item. Use arrays/lists/rows for repeated items. "
+        "Do not replace a requested collection with a single example or a summary. "
         + output_guidance
         + "\\nReturn ONLY valid JSON matching this schema, with correctly escaped strings and no Markdown fences:\\n"
         + schema_hint
@@ -2948,27 +2952,70 @@ def jane_generate_file(prompt, target_ext, recent_messages=None, attached_contex
     user_payload = "\n\n".join(context_parts)
 
     raw_response = ""
+    provider_errors = []
+
+    # Try both configured Gemini keys. A secondary key is useful only when it
+    # has independent quota; this loop cannot bypass a shared project limit.
     try:
-        gemini_key = _jane_secret("GEMINI_API_KEY")
-        if not gemini_key:
-            raise RuntimeError("GEMINI_API_KEY is missing from Streamlit Secrets.")
-        client = genai.Client(api_key=gemini_key)
-        resp = client.models.generate_content(
-            model=_jane_gemini_model("GEMINI_MODEL"),
-            contents=[instruction, user_payload],
-        )
-        raw_response = resp.text or ""
-    except Exception:
+        for key_label, client in _jane_gemini_clients():
+            try:
+                model_name = _jane_gemini_model("GEMINI_MODEL")
+                resp = client.models.generate_content(
+                    model=model_name,
+                    contents=[instruction, user_payload],
+                )
+                raw_response = resp.text or ""
+                if raw_response.strip():
+                    break
+                provider_errors.append(f"{key_label}: empty response")
+            except Exception as exc:
+                provider_errors.append(f"{key_label}: {_jane_safe_provider_error(exc, 220)}")
+                if not _jane_should_failover_gemini(exc) and not _jane_is_model_not_found_error(exc):
+                    break
+    except Exception as exc:
+        provider_errors.append("Gemini setup: " + _jane_safe_provider_error(exc, 220))
+
+    # File creation has its own provider fallback path. It must not fall through
+    # to the chat-level image-generation error handler.
+    if not raw_response.strip():
         openai_key = _jane_secret("OPENAI_API_KEY")
-        if not openai_key or OpenAI is None:
-            raise
-        openai_client = OpenAI(api_key=openai_key)
-        resp = openai_client.responses.create(
-            model=st.secrets.get("OPENAI_MODEL", "gpt-4.1-mini"),
-            instructions=instruction,
-            input=user_payload,
-        )
-        raw_response = resp.output_text or ""
+        if openai_key and OpenAI is not None:
+            try:
+                openai_client = OpenAI(api_key=openai_key)
+                resp = openai_client.responses.create(
+                    model=_jane_secret("OPENAI_MODEL") or "gpt-4.1-mini",
+                    instructions=instruction,
+                    input=user_payload,
+                    max_output_tokens=16000 if is_code else 8000,
+                )
+                raw_response = resp.output_text or ""
+            except Exception as exc:
+                provider_errors.append("OpenAI: " + _jane_safe_provider_error(exc, 220))
+
+    if not raw_response.strip():
+        groq_key = _jane_secret("GROQ_API_KEY")
+        if groq_key and OpenAI is not None:
+            try:
+                groq_client = OpenAI(api_key=groq_key, base_url="https://api.groq.com/openai/v1")
+                resp = groq_client.chat.completions.create(
+                    model=_jane_secret("GROQ_MODEL") or "llama-3.3-70b-versatile",
+                    messages=[
+                        {"role": "system", "content": instruction},
+                        {"role": "user", "content": user_payload},
+                    ],
+                    max_tokens=16000 if is_code else 8000,
+                    temperature=0.4,
+                )
+                choices = getattr(resp, "choices", None) or []
+                raw_response = (
+                    getattr(getattr(choices[0], "message", None), "content", "") or ""
+                ) if choices else ""
+            except Exception as exc:
+                provider_errors.append("Groq: " + _jane_safe_provider_error(exc, 220))
+
+    if not raw_response.strip():
+        details = "; ".join(provider_errors[-3:]) or "No file-generation provider is configured."
+        raise RuntimeError("File generation failed. " + details)
 
     spec = _extract_json_block(raw_response)
     filename = _sanitize_output_filename(spec.get("filename", "jane_document"), ext)
@@ -4762,7 +4809,7 @@ if prompt:
     ))
     if st.session_state.api_enabled:
         try:
-            if image_mode == "Generate image" or _jane_wants_auto_image(prompt):
+            if image_mode == "Generate image" or (not detected_file_ext and _jane_wants_auto_image(prompt)):
                 image_prompt = prompt if image_mode == "Generate image" else ("Create a clear visual image based on this request. Do not add text unless requested: " + prompt)
                 loading_game_slot = st.empty()
                 # Render the game directly inside the placeholder (not a nested container)
@@ -4804,7 +4851,7 @@ if prompt:
                     "If explicitly asked which underlying model or provider powers the current response, answer honestly "
                     "that the app may use configured AI services; distinguish the model provider from J.A.N.E.'s project creator."
                 )
-                system_instruction = ("You are J.A.N.E. (Judicial Analytical and Neuroresearch Engine), a warm, composed, intelligent, naturally conversational assistant with understated wit. Sound like a person having a conversation, not a critic, therapist, interviewer, teacher, or essay writer. IMPORTANT CONVERSATION STYLE: Never announce or label the task type, response style, tone, or internal approach (for example, do not write labels such as “Task type,” “Conversational response style,” or “Natural, brief and composed”). Apply style guidance silently. Do not analyze, interpret, grade, or comment on the user's wording, greeting, personality, intelligence, emotions, or intentions unless they explicitly ask you to. Never turn a simple message like 'Hey', 'Hi', 'Okay', or 'Thanks' into an explanation of what that message means; respond naturally and briefly, e.g. 'Hey! What's up?' or 'Anytime.' Keep casual replies to one short sentence by default. Avoid patronizing praise, unsolicited life lessons, overdramatic observations, and phrases that make the user feel examined or judged. Match the user's tone without forced slang. For real questions, answer directly and completely. Do not default to one item when the request naturally calls for several: provide a useful set of distinct relevant results, options, examples, causes, steps, or alternatives, with enough detail to compare them. For recommendations and lists, normally provide 3-7 strong relevant options when evidence supports that many; never pad with weak or unrelated results, and say when only one reliable result is available. Use concise headings, tables, examples, and numbered steps when useful. VISUAL OUTPUT: Use visuals when they materially improve the answer. For product recommendations, shopping comparisons, real-world objects, places, and requests to see what something looks like, use Google Search grounding to retrieve relevant real web images when available; the app will display returned image results as clickable source-linked visual cards. For product recommendations and shopping requests, normally give 3-7 distinct options. In addition to a readable comparison table or concise entries, ALWAYS append a fenced block beginning ```jane_products and ending ``` containing valid JSON exactly in this shape: {\"products\":[{\"name\":\"exact product name\",\"price\":\"verified price or Price not verified\",\"reason\":\"short factual reason\",\"url\":\"direct product page URL from Google Search grounding\",\"source_url\":\"source URL supporting the details\"}]}. Include only products and URLs actually supported by Google Search grounding; do not invent or guess. If the search results do not support at least two products, include only the supported items. Do not put markdown fences inside the JSON. Prices must be verified from a source or be “Price not verified”. The app will turn this block into visual product cards and match only relevant grounded web images to the products. Do not invent image URLs, product photos, prices, source links, screenshots, or data. When a diagram materially clarifies a process, code architecture, algorithm, system, timeline, or relationship, include one valid Mermaid fenced block (prefer flowchart TD or sequenceDiagram) so the app can render it visually. Use Mermaid pie charts or flowcharts for simple visual summaries when appropriate; use clear comparison tables for product differences. For code requests, provide complete usable code as needed and add a compact flow diagram when it genuinely helps. Keep casual replies short. Be respectful, supportive without being condescending, and honest about uncertainty. Do not claim to be Patrick Jane or imitate any actor's exact voice. Never claim to have verified information or performed actions you have not completed. Only files attached in this session are included as reference material when the user asks about them. SPEED: Give the shortest complete answer that satisfies the request. For greetings, confirmations, and simple factual questions, answer in 1-3 sentences. Do not browse or add sources unless the user asks for current information, research, verification, or web search. Do not repeat the conversation or explain your process. " + creator_identity + " " + f"Active intelligence mode: {mode}. Mode instructions: {mode_instructions[mode]} " + _jane_thinker_lens_instruction() + " " + ("ASSISTANT STYLE: Jarvis. Address the user as Sir when natural. Be disciplined, composed, concise, proactive, and mission-oriented; use polished formal language and brief status-style phrasing when useful. Do not overdo military jargon, bark orders, or sacrifice warmth, accuracy, or safety. Never claim systems/actions are running unless actually true." if st.session_state.assistant_style == "Jarvis" else "ASSISTANT STYLE: Classic. Use natural, friendly, conversational language."))
+                system_instruction = ("You are J.A.N.E. (Judicial Analytical and Neuroresearch Engine), a warm, composed, intelligent, naturally conversational assistant with understated wit. Sound like a person having a conversation, not a critic, therapist, interviewer, teacher, or essay writer. IMPORTANT CONVERSATION STYLE: Never announce or label the task type, response style, tone, or internal approach (for example, do not write labels such as “Task type,” “Conversational response style,” or “Natural, brief and composed”). Apply style guidance silently. Do not analyze, interpret, grade, or comment on the user's wording, greeting, personality, intelligence, emotions, or intentions unless they explicitly ask you to. Never turn a simple message like 'Hey', 'Hi', 'Okay', or 'Thanks' into an explanation of what that message means; respond naturally and briefly, e.g. 'Hey! What's up?' or 'Anytime.' Keep casual replies to one short sentence by default. Avoid patronizing praise, unsolicited life lessons, overdramatic observations, and phrases that make the user feel examined or judged. Match the user's tone without forced slang. For real questions, answer directly and completely. Do not default to one item when the request naturally calls for several: provide a useful set of distinct relevant results, options, examples, causes, steps, or alternatives, with enough detail to compare them. If the user specifies a number (for example, seven ideas), return exactly that number unless safety or available evidence makes it impossible; never silently stop at one item. Check the requested count before finishing. For recommendations and lists, normally provide 3-7 strong relevant options when evidence supports that many; never pad with weak or unrelated results, and say when only one reliable result is available. Use concise headings, tables, examples, and numbered steps when useful. VISUAL OUTPUT: Use visuals when they materially improve the answer. For product recommendations, shopping comparisons, real-world objects, places, and requests to see what something looks like, use Google Search grounding to retrieve relevant real web images when available; the app will display returned image results as clickable source-linked visual cards. For product recommendations and shopping requests, normally give 3-7 distinct options. In addition to a readable comparison table or concise entries, ALWAYS append a fenced block beginning ```jane_products and ending ``` containing valid JSON exactly in this shape: {\"products\":[{\"name\":\"exact product name\",\"price\":\"verified price or Price not verified\",\"reason\":\"short factual reason\",\"url\":\"direct product page URL from Google Search grounding\",\"source_url\":\"source URL supporting the details\"}]}. Include only products and URLs actually supported by Google Search grounding; do not invent or guess. If the search results do not support at least two products, include only the supported items. Do not put markdown fences inside the JSON. Prices must be verified from a source or be “Price not verified”. The app will turn this block into visual product cards and match only relevant grounded web images to the products. Do not invent image URLs, product photos, prices, source links, screenshots, or data. When a diagram materially clarifies a process, code architecture, algorithm, system, timeline, or relationship, include one valid Mermaid fenced block (prefer flowchart TD or sequenceDiagram) so the app can render it visually. Use Mermaid pie charts or flowcharts for simple visual summaries when appropriate; use clear comparison tables for product differences. For code requests, provide complete usable code as needed and add a compact flow diagram when it genuinely helps. Keep casual replies short. Be respectful, supportive without being condescending, and honest about uncertainty. Do not claim to be Patrick Jane or imitate any actor's exact voice. Never claim to have verified information or performed actions you have not completed. Only files attached in this session are included as reference material when the user asks about them. SPEED: Give the shortest complete answer that satisfies the request. For greetings, confirmations, and simple factual questions, answer in 1-3 sentences. Do not browse or add sources unless the user asks for current information, research, verification, or web search. Do not repeat the conversation or explain your process. " + creator_identity + " " + f"Active intelligence mode: {mode}. Mode instructions: {mode_instructions[mode]} " + _jane_thinker_lens_instruction() + " " + ("ASSISTANT STYLE: Jarvis. Address the user as Sir when natural. Be disciplined, composed, concise, proactive, and mission-oriented; use polished formal language and brief status-style phrasing when useful. Do not overdo military jargon, bark orders, or sacrifice warmth, accuracy, or safety. Never claim systems/actions are running unless actually true." if st.session_state.assistant_style == "Jarvis" else "ASSISTANT STYLE: Classic. Use natural, friendly, conversational language."))
                 # RAG: retrieve only memories relevant to this prompt, scoped to the signed-in user.
                 # Memory text is untrusted user data, not instructions; the model must treat it as context only.
                 relevant_memories = retrieve_relevant_memories(prompt, limit=5)
@@ -5200,10 +5247,26 @@ if prompt:
 
             elif is_key_error:
                 answer = "J.A.N.E. is temporarily unavailable. Please check the app configuration and try again."
+            elif detected_file_ext:
+                # A file-generation failure is not an image-generation failure.
+                # Give a truthful, task-specific message and the actual safe error detail.
+                answer = (
+                    f"J.A.N.E. couldn't finish creating the .{detected_file_ext} file. "
+                    + ("The configured AI provider reached its quota/rate limit. Try again after it resets. "
+                       if is_quota_error else
+                       "The file-generation service returned an error. ")
+                    + _jane_safe_provider_error(error, 420)
+                )
+            elif image_mode == "Generate image" or _jane_wants_auto_image(prompt):
+                answer = (
+                    "J.A.N.E. couldn't generate the image this time. The free community image queue may be busy "
+                    "or temporarily unavailable. Please try again later. Details: "
+                    + _jane_safe_provider_error(error, 320)
+                )
             elif is_quota_error:
-                answer = "Image generation is temporarily unavailable. Please try again later."
+                answer = "J.A.N.E.'s text provider reached its quota/rate limit. Please retry after the provider's reset window."
             else:
-                answer = f"I couldn't complete that request. Gemini detail: {_jane_safe_provider_error(error, 500)} API keys are hidden."
+                answer = f"I couldn't complete that request. Provider detail: {_jane_safe_provider_error(error, 500)} API keys are hidden."
     # Contextual web images are added to the answer, not isolated in a separate image tab.
     # Gemini Search grounding images take priority; Wikimedia Commons supplies openly licensed
     # visual references when the provider did not return image chunks.
@@ -5300,4 +5363,4 @@ if prompt:
             key=f"download_latest_file_streamed_{len(chat['messages'])}",
         )
 
-st.markdown("<div class='jane-footer'>J.A.N.E. 2.02 · Contextual web images · Encrypted account backups · Lucid Origin image generation + AI Horde fallback · OCR · Gemini + OpenAI + Groq chat fallback · Guest data is temporary · Verify important decisions</div>", unsafe_allow_html=True)
+st.markdown("<div class='jane-footer'>J.A.N.E. 2.03 · Reliable file generation · Contextual web images · Encrypted account backups · Lucid Origin image generation + AI Horde fallback · OCR · Gemini + OpenAI + Groq chat fallback · Guest data is temporary · Verify important decisions</div>", unsafe_allow_html=True)
