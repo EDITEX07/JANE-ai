@@ -1010,7 +1010,7 @@ if "chats" not in st.session_state:
 for key, default in {
     "profile_name": "Explorer", "api_enabled": True, "uploaded_files": {},
     "pending_prompt": None, "intelligence_mode": "Adaptive", "thinker_specialization": "General-purpose", "assistant_style": "Classic",
-    "auth_user": None, "auth_token": None, "auth_refresh_token": None, "auth_mode": "signin", "jane_guest_mode": False, "voice_speed": 1.0, "ui_theme": "Red",
+    "auth_user": None, "auth_token": None, "auth_refresh_token": None, "auth_mode": "signin", "jane_guest_mode": False, "jane_logout_pending": False, "voice_speed": 1.0, "ui_theme": "Red",
     "image_gallery": [], "winning_product_finder_data": [], "winning_product_finder_source": "",
 }.items():
     if key not in st.session_state:
@@ -1437,6 +1437,7 @@ def _jane_enter_guest_mode():
     st.session_state.auth_token = None
     st.session_state.auth_refresh_token = None
     st.session_state.jane_guest_mode = True
+    st.session_state.jane_logout_pending = True
     st.session_state.profile_name = "Guest"
     _jane_reset_local_workspace()
     st.session_state.jane_entry_screen = "workspace"
@@ -3486,7 +3487,9 @@ if "auth_user" not in st.session_state:
 if "auth_token" not in st.session_state:
     st.session_state.auth_token = None
 
-if (not st.session_state.get("auth_user") and not st.session_state.get("jane_guest_mode")
+if (not st.session_state.get("auth_user")
+        and not st.session_state.get("jane_guest_mode")
+        and not st.session_state.get("jane_logout_pending")
         and JANE_COOKIE_READY and JANE_COOKIE_MANAGER is not None and JANE_COOKIE_CIPHER is not None):
     try:
         saved_cookie = JANE_COOKIE_MANAGER.get("jane_auth")
@@ -3612,6 +3615,8 @@ if st.session_state.jane_entry_screen != "workspace":
                     _jane_reset_local_workspace()
                     st.session_state.jane_guest_mode = False
                     st.session_state.auth_user = {"email": result.get("email", email.strip()), "uid": result.get("localId", "")}
+                    st.session_state.jane_logout_pending = False
+                    st.session_state.jane_guest_mode = False
                     _jane_audit_event("login_success")
                     st.session_state.auth_token = result.get("idToken")
                     st.session_state.auth_refresh_token = result.get("refreshToken")
@@ -3720,10 +3725,20 @@ with st.sidebar:
             st.rerun()
         if st.button("Sign out", use_container_width=True, key="jane_sign_out"):
             _jane_audit_event("logout")
+            # Set this BEFORE deleting the cookie and rerunning. Cookie-manager
+            # updates are delivered by the browser component asynchronously;
+            # without this latch, the same rerun can read the old cookie and
+            # silently sign the user straight back into the previous account.
+            st.session_state.jane_logout_pending = True
+            st.session_state.jane_guest_mode = False
             st.session_state.auth_user = None
             st.session_state.auth_token = None
             st.session_state.auth_refresh_token = None
-            st.session_state.jane_guest_mode = False
+            st.session_state.pop("auth_session_error", None)
+            st.session_state.pop("auth_persistence_notice", None)
+            st.session_state.pop("chat_history_loaded_uid", None)
+            st.session_state.pop("memory_cache", None)
+            st.session_state.pop("shared_memory_context", None)
             _clear_persistent_login()
             _jane_reset_local_workspace()
             st.session_state.jane_entry_screen = "welcome"
