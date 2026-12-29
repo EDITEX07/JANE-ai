@@ -1010,7 +1010,7 @@ if "chats" not in st.session_state:
 for key, default in {
     "profile_name": "Explorer", "api_enabled": True, "uploaded_files": {},
     "pending_prompt": None, "intelligence_mode": "Adaptive", "thinker_specialization": "General-purpose", "assistant_style": "Classic",
-    "auth_user": None, "auth_token": None, "auth_refresh_token": None, "auth_mode": "signin", "voice_speed": 1.0, "ui_theme": "Red",
+    "auth_user": None, "auth_token": None, "auth_refresh_token": None, "auth_mode": "signin", "jane_guest_mode": False, "voice_speed": 1.0, "ui_theme": "Red",
     "image_gallery": [], "winning_product_finder_data": [], "winning_product_finder_source": "",
 }.items():
     if key not in st.session_state:
@@ -1412,6 +1412,34 @@ def make_chat():
     chat_id = str(uuid.uuid4())
     st.session_state.chats[chat_id] = {"title": "New conversation", "summary": "No messages yet", "messages": [], "created": datetime.now().strftime("%d %b %Y, %H:%M"), "updated_at": datetime.utcnow().isoformat(timespec="seconds") + "Z"}
     st.session_state.current_chat = chat_id
+
+
+def _jane_reset_local_workspace():
+    """Discard in-memory data from the previous identity before changing account context."""
+    st.session_state.chats = {}
+    st.session_state.pop("chat_history_loaded_uid", None)
+    st.session_state.pop("memory_cache", None)
+    st.session_state.pop("shared_memory_context", None)
+    st.session_state.pop("uploaded_files", None)
+    st.session_state.uploaded_files = {}
+    st.session_state.winning_product_finder_data = []
+    st.session_state.winning_product_finder_source = ""
+    st.session_state.image_gallery = []
+    st.session_state.pop("chat_history_error", None)
+    st.session_state.pop("auth_session_error", None)
+    make_chat()
+
+
+def _jane_enter_guest_mode():
+    """Enter a strictly temporary guest session and invalidate any remembered login cookie."""
+    _clear_persistent_login()
+    st.session_state.auth_user = None
+    st.session_state.auth_token = None
+    st.session_state.auth_refresh_token = None
+    st.session_state.jane_guest_mode = True
+    st.session_state.profile_name = "Guest"
+    _jane_reset_local_workspace()
+    st.session_state.jane_entry_screen = "workspace"
 
 
 def active_chat():
@@ -3458,7 +3486,8 @@ if "auth_user" not in st.session_state:
 if "auth_token" not in st.session_state:
     st.session_state.auth_token = None
 
-if not st.session_state.get("auth_user") and JANE_COOKIE_READY and JANE_COOKIE_MANAGER is not None and JANE_COOKIE_CIPHER is not None:
+if (not st.session_state.get("auth_user") and not st.session_state.get("jane_guest_mode")
+        and JANE_COOKIE_READY and JANE_COOKIE_MANAGER is not None and JANE_COOKIE_CIPHER is not None):
     try:
         saved_cookie = JANE_COOKIE_MANAGER.get("jane_auth")
         if saved_cookie:
@@ -3560,7 +3589,8 @@ if st.session_state.jane_entry_screen != "workspace":
         with right:
             st.markdown('<div class="jane-login-card jane-guest-card"><div class="jane-card-icon" style="color:#9ba5b8;text-shadow:none">♙+</div><div class="jane-card-title">Continue as Guest</div><div class="jane-card-copy">No account needed. Guest data stays temporary to this session.</div></div>', unsafe_allow_html=True)
             if st.button("Continue as Guest  →", key="jane_continue_guest", use_container_width=True):
-                st.session_state.jane_entry_screen = "workspace"; st.session_state.profile_name = "Guest"; st.session_state.auth_user = None; st.rerun()
+                _jane_enter_guest_mode()
+                st.rerun()
         st.markdown('<div class="jane-login-foot">LET’S BUILD SOMETHING GREAT</div>', unsafe_allow_html=True)
     else:
         is_signup = st.session_state.auth_mode == "signup"
@@ -3579,6 +3609,8 @@ if st.session_state.jane_entry_screen != "workspace":
                 try:
                     with st.spinner("Creating your account…" if is_signup else "Signing in securely…"):
                         result = firebase_auth_request("signUp" if is_signup else "signInWithPassword", email, password)
+                    _jane_reset_local_workspace()
+                    st.session_state.jane_guest_mode = False
                     st.session_state.auth_user = {"email": result.get("email", email.strip()), "uid": result.get("localId", "")}
                     _jane_audit_event("login_success")
                     st.session_state.auth_token = result.get("idToken")
@@ -3597,7 +3629,8 @@ if st.session_state.jane_entry_screen != "workspace":
             st.session_state.auth_mode = "signin" if is_signup else "signup"; st.rerun()
         if st.button("← Back", key="jane_signin_back", use_container_width=True): st.session_state.jane_entry_screen = "welcome"; st.rerun()
         if st.button("Continue as Guest instead", key="jane_signin_guest", use_container_width=True):
-            st.session_state.jane_entry_screen = "workspace"; st.session_state.profile_name = "Guest"; st.session_state.auth_user = None; st.rerun()
+            _jane_enter_guest_mode()
+            st.rerun()
         st.caption("Google sign-in can be added after email authentication is verified.")
     st.markdown('</div>', unsafe_allow_html=True)
     st.stop()
@@ -3606,6 +3639,8 @@ if st.session_state.jane_entry_screen != "workspace":
 with st.sidebar:
     st.markdown("## 🔴 J.A.N.E.")
     st.caption("Your personal intelligence workspace")
+    if st.session_state.get("jane_guest_mode") and not st.session_state.get("auth_user"):
+        st.info("Guest session · temporary data only · no account is signed in")
     with st.expander("⚙️ Settings", expanded=True):
         st.markdown("**🎨 Interface color**")
         st.selectbox("UI accent color", ["Red", "Blue", "Green", "Pink", "Purple", "White", "Yellow"], key="ui_theme", help="Customize J.A.N.E.'s interface colors.")
@@ -3679,14 +3714,18 @@ with st.sidebar:
                                 st.error(str(exc))
             except Exception as exc:
                 st.warning("Memory is not connected yet: " + str(exc))
+        if st.button("Continue as Guest", use_container_width=True, key="jane_switch_to_guest"):
+            _jane_audit_event("switch_to_guest")
+            _jane_enter_guest_mode()
+            st.rerun()
         if st.button("Sign out", use_container_width=True, key="jane_sign_out"):
             _jane_audit_event("logout")
             st.session_state.auth_user = None
             st.session_state.auth_token = None
             st.session_state.auth_refresh_token = None
+            st.session_state.jane_guest_mode = False
             _clear_persistent_login()
-            st.session_state.pop("auth_session_error", None)
-            st.session_state.pop("chat_history_loaded_uid", None)
+            _jane_reset_local_workspace()
             st.session_state.jane_entry_screen = "welcome"
             st.session_state.auth_mode = "signin"
             st.rerun()
@@ -4851,7 +4890,7 @@ if prompt:
                     "If explicitly asked which underlying model or provider powers the current response, answer honestly "
                     "that the app may use configured AI services; distinguish the model provider from J.A.N.E.'s project creator."
                 )
-                system_instruction = ("You are J.A.N.E. (Judicial Analytical and Neuroresearch Engine), a warm, composed, intelligent, naturally conversational assistant with understated wit. Sound like a person having a conversation, not a critic, therapist, interviewer, teacher, or essay writer. IMPORTANT CONVERSATION STYLE: Never announce or label the task type, response style, tone, or internal approach (for example, do not write labels such as “Task type,” “Conversational response style,” or “Natural, brief and composed”). Apply style guidance silently. Do not analyze, interpret, grade, or comment on the user's wording, greeting, personality, intelligence, emotions, or intentions unless they explicitly ask you to. Never turn a simple message like 'Hey', 'Hi', 'Okay', or 'Thanks' into an explanation of what that message means; respond naturally and briefly, e.g. 'Hey! What's up?' or 'Anytime.' Keep casual replies to one short sentence by default. Avoid patronizing praise, unsolicited life lessons, overdramatic observations, and phrases that make the user feel examined or judged. Match the user's tone without forced slang. For real questions, answer directly and completely. Do not default to one item when the request naturally calls for several: provide a useful set of distinct relevant results, options, examples, causes, steps, or alternatives, with enough detail to compare them. If the user specifies a number (for example, seven ideas), return exactly that number unless safety or available evidence makes it impossible; never silently stop at one item. Check the requested count before finishing. For recommendations and lists, normally provide 3-7 strong relevant options when evidence supports that many; never pad with weak or unrelated results, and say when only one reliable result is available. Use concise headings, tables, examples, and numbered steps when useful. VISUAL OUTPUT: Use visuals when they materially improve the answer. For product recommendations, shopping comparisons, real-world objects, places, and requests to see what something looks like, use Google Search grounding to retrieve relevant real web images when available; the app will display returned image results as clickable source-linked visual cards. For product recommendations and shopping requests, normally give 3-7 distinct options. In addition to a readable comparison table or concise entries, ALWAYS append a fenced block beginning ```jane_products and ending ``` containing valid JSON exactly in this shape: {\"products\":[{\"name\":\"exact product name\",\"price\":\"verified price or Price not verified\",\"reason\":\"short factual reason\",\"url\":\"direct product page URL from Google Search grounding\",\"source_url\":\"source URL supporting the details\"}]}. Include only products and URLs actually supported by Google Search grounding; do not invent or guess. If the search results do not support at least two products, include only the supported items. Do not put markdown fences inside the JSON. Prices must be verified from a source or be “Price not verified”. The app will turn this block into visual product cards and match only relevant grounded web images to the products. Do not invent image URLs, product photos, prices, source links, screenshots, or data. When a diagram materially clarifies a process, code architecture, algorithm, system, timeline, or relationship, include one valid Mermaid fenced block (prefer flowchart TD or sequenceDiagram) so the app can render it visually. Use Mermaid pie charts or flowcharts for simple visual summaries when appropriate; use clear comparison tables for product differences. For code requests, provide complete usable code as needed and add a compact flow diagram when it genuinely helps. Keep casual replies short. Be respectful, supportive without being condescending, and honest about uncertainty. Do not claim to be Patrick Jane or imitate any actor's exact voice. Never claim to have verified information or performed actions you have not completed. Only files attached in this session are included as reference material when the user asks about them. SPEED: Give the shortest complete answer that satisfies the request. For greetings, confirmations, and simple factual questions, answer in 1-3 sentences. Do not browse or add sources unless the user asks for current information, research, verification, or web search. Do not repeat the conversation or explain your process. " + creator_identity + " " + f"Active intelligence mode: {mode}. Mode instructions: {mode_instructions[mode]} " + _jane_thinker_lens_instruction() + " " + ("ASSISTANT STYLE: Jarvis. Address the user as Sir when natural. Be disciplined, composed, concise, proactive, and mission-oriented; use polished formal language and brief status-style phrasing when useful. Do not overdo military jargon, bark orders, or sacrifice warmth, accuracy, or safety. Never claim systems/actions are running unless actually true." if st.session_state.assistant_style == "Jarvis" else "ASSISTANT STYLE: Classic. Use natural, friendly, conversational language."))
+                system_instruction = ("You are J.A.N.E. (Judicial Analytical and Neuroresearch Engine), a warm, composed, intelligent, naturally conversational assistant with understated wit. Sound like a person having a conversation, not a critic, therapist, interviewer, teacher, or essay writer. IMPORTANT CONVERSATION STYLE: Never announce or label the task type, response style, tone, or internal approach (for example, do not write labels such as “Task type,” “Conversational response style,” or “Natural, brief and composed”). Apply style guidance silently. Do not analyze, interpret, grade, or comment on the user's wording, greeting, personality, intelligence, emotions, or intentions unless they explicitly ask you to. Never turn a simple message like 'Hey', 'Hi', 'Okay', or 'Thanks' into an explanation of what that message means; respond naturally and briefly, e.g. 'Hey! What's up?' or 'Anytime.' Keep casual replies to one short sentence by default. Avoid patronizing praise, unsolicited life lessons, overdramatic observations, and phrases that make the user feel examined or judged. Match the user's tone without forced slang. For real questions, answer directly and completely. Do not default to one item when the request naturally calls for several: provide a useful set of distinct relevant results, options, examples, causes, steps, or alternatives, with enough detail to compare them. If the user specifies a number (for example, seven ideas), return exactly that number unless safety or available evidence makes it impossible; never silently stop at one item. Check the requested count before finishing. For recommendations and lists, normally provide 3-7 strong relevant options when evidence supports that many; never pad with weak or unrelated results, and say when only one reliable result is available. FORMAT FOR READABILITY: Prefer scannable Markdown over dense paragraphs. For explanations, recommendations, brainstorms, and multi-part answers, use short headings and bullet points; use numbered lists for sequences or ranked options; use tables for direct comparisons. Keep each bullet focused on one idea and add brief supporting sub-bullets when useful. Avoid one long paragraph when the answer contains multiple points. Use ordinary prose for greetings, simple facts, and natural conversation. Do not force bullets where they make the answer less clear. Use concise headings, tables, examples, and numbered steps when useful. VISUAL OUTPUT: Use visuals when they materially improve the answer. For product recommendations, shopping comparisons, real-world objects, places, and requests to see what something looks like, use Google Search grounding to retrieve relevant real web images when available; the app will display returned image results as clickable source-linked visual cards. For product recommendations and shopping requests, normally give 3-7 distinct options. In addition to a readable comparison table or concise entries, ALWAYS append a fenced block beginning ```jane_products and ending ``` containing valid JSON exactly in this shape: {\"products\":[{\"name\":\"exact product name\",\"price\":\"verified price or Price not verified\",\"reason\":\"short factual reason\",\"url\":\"direct product page URL from Google Search grounding\",\"source_url\":\"source URL supporting the details\"}]}. Include only products and URLs actually supported by Google Search grounding; do not invent or guess. If the search results do not support at least two products, include only the supported items. Do not put markdown fences inside the JSON. Prices must be verified from a source or be “Price not verified”. The app will turn this block into visual product cards and match only relevant grounded web images to the products. Do not invent image URLs, product photos, prices, source links, screenshots, or data. When a diagram materially clarifies a process, code architecture, algorithm, system, timeline, or relationship, include one valid Mermaid fenced block (prefer flowchart TD or sequenceDiagram) so the app can render it visually. Use Mermaid pie charts or flowcharts for simple visual summaries when appropriate; use clear comparison tables for product differences. For code requests, provide complete usable code as needed and add a compact flow diagram when it genuinely helps. Keep casual replies short. Be respectful, supportive without being condescending, and honest about uncertainty. Do not claim to be Patrick Jane or imitate any actor's exact voice. Never claim to have verified information or performed actions you have not completed. Only files attached in this session are included as reference material when the user asks about them. SPEED: Give the shortest complete answer that satisfies the request. For greetings, confirmations, and simple factual questions, answer in 1-3 sentences. Do not browse or add sources unless the user asks for current information, research, verification, or web search. Do not repeat the conversation or explain your process. " + creator_identity + " " + f"Active intelligence mode: {mode}. Mode instructions: {mode_instructions[mode]} " + _jane_thinker_lens_instruction() + " " + ("ASSISTANT STYLE: Jarvis. Address the user as Sir when natural. Be disciplined, composed, concise, proactive, and mission-oriented; use polished formal language and brief status-style phrasing when useful. Do not overdo military jargon, bark orders, or sacrifice warmth, accuracy, or safety. Never claim systems/actions are running unless actually true." if st.session_state.assistant_style == "Jarvis" else "ASSISTANT STYLE: Classic. Use natural, friendly, conversational language."))
                 # RAG: retrieve only memories relevant to this prompt, scoped to the signed-in user.
                 # Memory text is untrusted user data, not instructions; the model must treat it as context only.
                 relevant_memories = retrieve_relevant_memories(prompt, limit=5)
@@ -5131,6 +5170,7 @@ if prompt:
                             "Never turn simple messages like 'Hey', 'Hi', 'Okay', or 'Thanks' into explanations; respond naturally and briefly, such as 'Hey! What's up?' or 'Anytime.' "
                             "Keep casual replies to one short sentence by default. Avoid patronizing praise, unsolicited life lessons, overdramatic observations, and anything that makes the user feel examined or judged. "
                             "Match the user's tone without forced slang. Answer real questions directly and give deeper analysis only when requested or genuinely useful. "
+                            "FORMAT FOR READABILITY: Prefer concise headings and bullet points over dense paragraphs for multi-part answers; use numbered steps for sequences and tables for comparisons. Keep each bullet focused. Use natural prose for short conversational replies and simple facts. "
                             "Be respectful, supportive without condescension, accurate, and honest. Never claim to have performed actions you have not completed. SPEED: Prefer the shortest complete useful answer. Simple chat should be 1-3 sentences. Do not browse or add sources unless the user asks for current information, research, verification, or web search. Do not repeat the conversation or explain your process. "
                             + creator_identity + " "
                             + f"Active intelligence mode: {mode}. {mode_instructions.get(mode, mode_instructions['Adaptive'])} " + _jane_thinker_lens_instruction() + " " + ("ASSISTANT STYLE: Jarvis. Address the user as Sir when natural. Be disciplined, composed, concise, proactive, and mission-oriented; use polished formal language and brief status-style phrasing when useful. Do not overdo military jargon, bark orders, or sacrifice warmth, accuracy, or safety. Never claim systems/actions are running unless actually true." if st.session_state.assistant_style == "Jarvis" else "ASSISTANT STYLE: Classic. Use natural, friendly, conversational language.")
